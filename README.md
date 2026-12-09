@@ -22,5 +22,21 @@
 - [开发流程](SKILL.md)
 - [测量与验收](references/evaluation.md)
 - [实验记录与续接](references/records.md)
+- [轨迹复用与可视化监控工具 (`cklab`)](references/cklab-tooling.md)
 
-本仓库提供研发规范；具体算子实现、执行环境和验证工具由项目提供。
+## 配套工具 (`cklab`)
+
+本分支新增了零依赖参考工具链 `cklab/`，把 `kernel-lab` 的证据门禁与外部谱系搜索（参考 CompoundingKernel, arXiv:2611.19230v1）、**跨任务可复用轨迹知识库（Trajectory Playbook）** 以及 **Trial & Version 关系流程图监控面板**整合在一起：
+
+- **外部谱系档案 (`cklab/archive.py`)**：不可变源码快照 + append-only `ledger.jsonl` + 原子重建只读 `archive.sqlite`（带 SQLite authorizer 写拦截），支持 Warm Restart 与三比较角色追溯。
+- **外置验证与可执行发布审计 (`cklab/verifier.py`, `cklab/release_checker.py`)**：静态/运行时反作弊、独立高精度 Golden 误差幅度+方向漂移双门、非对齐/极端分布鲁棒性门、L2 Flush 交替配对计时、独立显存峰值计量与四阶段封存激活。
+- **跨任务轨迹蒸馏与检索 (`cklab/playbook.py`)**：从已完成的优化账本蒸馏 `winning_transition`、`stepping_stone` 与 `anti_pattern` 卡片，支持按硬件/算子族/瓶颈检索、严格污染隔离（`exclude_task_ids`）与跨任务闭环置信度回写。
+- **Trial & Version 关系流程图监控面板 (`cklab/monitor.py`, `cklab/monitor_ui.html`)**：支持实时本地 HTTP 轮询与单文件 HTML 导出，同时兼容 `cklab` 账本与经典 `kernel-lab/campaign-state@1` JSON，展示 `derives`、`sealed_as`、`release_chain`、`informs`、`rolled_back` 五类关系边、三角色检查器、逐 Shape 指标与源码 Diff。
+
+```bash
+# 运行单元测试与 release_checker 正负例验证
+python3 -m unittest discover -s tests -v
+
+# 启动实时 Trial/Version 关系监控面板（或加 --export-html 导出单文件）
+python3 -m cklab.cli monitor --runs-dir runs --playbook-dir playbook --port 8776
+```

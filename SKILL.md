@@ -102,6 +102,8 @@ Use project scripts for repetitive or fragile operations, especially measurement
 
 Maintain a compact [continuation record](references/records.md#continuation) so the campaign can resume from files rather than memory, reconciling progress and default-entry state against artifacts on resume.
 
+When reusable cross-task trajectory distillation or live Trial/Version lineage visualization is desired, see the optional companion toolchain in [cklab-tooling.md](references/cklab-tooling.md) (`cklab` external read-only SQL archive, Trajectory Playbook distillation/retrieval with contamination isolation, and the Trial/Version flowchart monitor).
+
 Keep final report claims truthful and scoped per [skill effectiveness report](references/records.md#skill-effectiveness-report) (distinguishing workflow followed, kernel gains measured, cross-task transfer, and causal gain).
 
 This skill coordinates the developer's available tools; it does not independently schedule work or guarantee that an agent follows instructions. Respect the task's authorization and resource limits. A read-only analysis request does not authorize running an optimization campaign.

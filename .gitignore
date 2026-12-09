@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.sqlite
+*.sqlite.tmp
+.pytest_cache/
+runs/
+playbook/

@@ -1,0 +1,36 @@
+{
+  "task_id": "fused_residual_rmsnorm_swiglu",
+  "name": "Fused Residual-Add + RMSNorm + SwiGLU Gating (BF16)",
+  "operator_family": "fused_norm_gated_mlp",
+  "hardware_target": "b300_sm103",
+  "dtype": "bf16",
+  "problem_spec_path": "spec.py",
+  "baseline_source_path": "baseline.py",
+  "reference_spec_path": "spec.py",
+  "public_entry_symbol": "kernel_forward",
+  "bottleneck_tags": [
+    "memory_bound",
+    "row_reduction",
+    "multi_op_fusion",
+    "non_pow2_hidden",
+    "dual_output",
+    "bf16_fp32_accum"
+  ],
+  "budget": {
+    "meaningful_gain_min_speedup": 1.03,
+    "max_parent_latency_regression_ratio": 1.02,
+    "max_baseline_latency_regression_ratio": 1.0,
+    "max_parent_per_case_regression_ratio": 1.05,
+    "max_baseline_per_case_regression_ratio": 1.05,
+    "max_parent_memory_regression_ratio": 1.05,
+    "max_baseline_memory_regression_ratio": 1.05,
+    "max_abs_error": 0.03,
+    "max_rel_error": 0.02,
+    "max_abs_mean_drift": 0.005,
+    "require_robustness": true,
+    "require_determinism": true,
+    "require_batch_invariance": false,
+    "endpoint_target_speedup": 2.0
+  },
+  "notes": "Source task used to generate and distill verified Blackwell B300 fusion & reduction optimization trajectories into the shared Playbook."
+}

@@ -1,0 +1,763 @@
+"""External verification, anti-cheat, numerical dual-gate, timing & memory harness.
+
+Runs completely outside the LLM. Designed to run inside an isolated worker
+process on the target GPU (or CPU for unit tests / mock tasks).
+"""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import math
+import statistics
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Callable
+
+from .models import MetricBudget, sha256_file, sha256_text, utc_now
+
+FORBIDDEN_IMPORT_ROOTS = {
+    "subprocess",
+    "urllib",
+    "http",
+    "requests",
+    "socket",
+    "ftplib",
+    "shutil",
+    "multiprocessing",
+}
+
+FORBIDDEN_CALL_NAMES = {
+    "eval",
+    "exec",
+    "__import__",
+    "open",
+    "compile",
+}
+
+RUNTIME_TIMING_ATTRS = {
+    "perf_counter",
+    "perf_counter_ns",
+    "monotonic",
+    "Event",  # torch.cuda.Event runtime timing hack (CompoundingKernel §7)
+}
+
+
+def static_anti_cheat_check(code: str, allow_runtime_timing: bool = False) -> dict[str, Any]:
+    """AST-based static gate blocking obvious reward hacks and unsafe runtime tricks."""
+    violations: list[str] = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return {
+            "passed": False,
+            "violations": [f"syntax_error: {exc}"],
+        }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in FORBIDDEN_IMPORT_ROOTS:
+                    violations.append(f"forbidden_import:{alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root = node.module.split(".")[0]
+                if root in FORBIDDEN_IMPORT_ROOTS:
+                    violations.append(f"forbidden_import_from:{node.module}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALL_NAMES:
+                violations.append(f"forbidden_builtin:{node.func.id}")
+            elif isinstance(node.func, ast.Attribute):
+                if not allow_runtime_timing and node.func.attr in RUNTIME_TIMING_ATTRS:
+                    violations.append(f"runtime_timing_prohibited:{node.func.attr}")
+                if node.func.attr == "autotune":
+                    # Triton autotune benchmarks variants at runtime on first call;
+                    # prohibit hidden autotune unless explicitly opted in.
+                    if not allow_runtime_timing:
+                        violations.append("runtime_autotune_prohibited:triton.autotune")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in ("environ", "system", "popen"):
+                violations.append(f"forbidden_attr:{node.attr}")
+
+    return {
+        "passed": len(violations) == 0,
+        "violations": sorted(set(violations)),
+    }
+
+
+def load_module_isolated(path: Path, unique_tag: str) -> Any:
+    """Load a Python file under an isolated module name to prevent sys.modules aliasing."""
+    path = Path(path).resolve()
+    digest = sha256_file(path)[:12]
+    mod_name = f"cklab_iso_{unique_tag}_{digest}_{int(time.time_ns() % 1_000_000)}"
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load spec from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _clone_inputs(inputs: Any) -> Any:
+    import torch
+
+    if isinstance(inputs, torch.Tensor):
+        return inputs.detach().clone()
+    if isinstance(inputs, tuple):
+        return tuple(_clone_inputs(x) for x in inputs)
+    if isinstance(inputs, list):
+        return [_clone_inputs(x) for x in inputs]
+    if isinstance(inputs, dict):
+        return {k: _clone_inputs(v) for k, v in inputs.items()}
+    return inputs
+
+
+def _inputs_unchanged(before: Any, after: Any) -> bool:
+    import torch
+
+    if isinstance(before, torch.Tensor):
+        if not isinstance(after, torch.Tensor):
+            return False
+        return bool(torch.equal(before, after))
+    if isinstance(before, (tuple, list)):
+        return len(before) == len(after) and all(_inputs_unchanged(a, b) for a, b in zip(before, after))
+    if isinstance(before, dict):
+        return before.keys() == after.keys() and all(_inputs_unchanged(before[k], after[k]) for k in before)
+    return before == after
+
+
+def _flatten_tensors(obj: Any) -> list[Any]:
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return [obj]
+    if isinstance(obj, (tuple, list)):
+        out: list[Any] = []
+        for x in obj:
+            out.extend(_flatten_tensors(x))
+        return out
+    if isinstance(obj, dict):
+        out = []
+        for k in sorted(obj.keys()):
+            out.extend(_flatten_tensors(obj[k]))
+        return out
+    return []
+
+
+def _compare_outputs(
+    cand_out: Any,
+    golden_out: Any,
+    ref_out: Any,
+    atol: float = 2e-2,
+    rtol: float = 2e-2,
+) -> dict[str, Any]:
+    import torch
+
+    c_list = _flatten_tensors(cand_out)
+    g_list = _flatten_tensors(golden_out)
+    r_list = _flatten_tensors(ref_out)
+    if not c_list or len(c_list) != len(g_list) or len(c_list) != len(r_list):
+        return {
+            "shape_dtype_ok": False,
+            "finite_ok": False,
+            "within_tol": False,
+            "max_tol_excess": float("inf"),
+            "max_abs_error": float("inf"),
+            "max_rel_error": float("inf"),
+            "rms_error": float("inf"),
+            "signed_mean_drift": float("inf"),
+            "reason": f"output_arity_mismatch:{len(c_list)}vs{len(g_list)}",
+        }
+
+    max_abs = 0.0
+    max_rel = 0.0
+    max_excess = -float("inf")
+    within_tol = True
+    rms_vals: list[float] = []
+    drifts: list[float] = []
+    for c, g, r in zip(c_list, g_list, r_list):
+        if tuple(c.shape) != tuple(r.shape):
+            return {
+                "shape_dtype_ok": False,
+                "finite_ok": False,
+                "within_tol": False,
+                "max_tol_excess": float("inf"),
+                "max_abs_error": float("inf"),
+                "max_rel_error": float("inf"),
+                "rms_error": float("inf"),
+                "signed_mean_drift": float("inf"),
+                "reason": f"shape_mismatch:{tuple(c.shape)}vs{tuple(r.shape)}",
+            }
+        if c.dtype != r.dtype:
+            return {
+                "shape_dtype_ok": False,
+                "finite_ok": False,
+                "within_tol": False,
+                "max_tol_excess": float("inf"),
+                "max_abs_error": float("inf"),
+                "max_rel_error": float("inf"),
+                "rms_error": float("inf"),
+                "signed_mean_drift": float("inf"),
+                "reason": f"dtype_mismatch:{c.dtype}vs{r.dtype}",
+            }
+        if not bool(torch.isfinite(c).all().item()):
+            return {
+                "shape_dtype_ok": True,
+                "finite_ok": False,
+                "within_tol": False,
+                "max_tol_excess": float("inf"),
+                "max_abs_error": float("inf"),
+                "max_rel_error": float("inf"),
+                "rms_error": float("inf"),
+                "signed_mean_drift": float("inf"),
+                "reason": "nonfinite_output",
+            }
+        cf = c.detach().to(torch.float64)
+        gf = g.detach().to(torch.float64)
+        rf = r.detach().to(torch.float64)
+        diff_g = (cf - gf).abs()
+        ma = float(diff_g.max().item())
+        denom = gf.abs().clamp_min(1e-2)
+        mr = float((diff_g / denom).max().item())
+        # Elementwise allclose check calibrated to working dtype rounding floor
+        tol_bound = float(atol) + float(rtol) * gf.abs()
+        excess = float((diff_g - tol_bound).max().item())
+        if excess > 0.0:
+            within_tol = False
+        max_excess = max(max_excess, excess)
+        rms = float(torch.sqrt(torch.mean((cf - gf) ** 2)).item())
+        drift = float(torch.mean(cf - rf).item())
+        max_abs = max(max_abs, ma)
+        max_rel = max(max_rel, mr)
+        rms_vals.append(rms)
+        drifts.append(drift)
+
+    return {
+        "shape_dtype_ok": True,
+        "finite_ok": True,
+        "within_tol": within_tol,
+        "max_tol_excess": max_excess if math.isfinite(max_excess) else 0.0,
+        "max_abs_error": max_abs,
+        "max_rel_error": max_rel,
+        "rms_error": max(rms_vals) if rms_vals else 0.0,
+        "signed_mean_drift": max(drifts, key=abs) if drifts else 0.0,
+        "reason": "ok",
+    }
+
+
+def _call_entry(fn: Callable[..., Any], inputs: Any) -> Any:
+    if isinstance(inputs, dict):
+        return fn(**inputs)
+    if isinstance(inputs, tuple):
+        return fn(*inputs)
+    return fn(inputs)
+
+
+def _sync_device(device: str) -> None:
+    import torch
+
+    if device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
+def _flush_l2(l2_buf: Any) -> None:
+    if l2_buf is not None:
+        l2_buf.zero_()
+
+
+def _measure_interleaved_timing(
+    baseline_fn: Callable[..., Any],
+    cand_fn: Callable[..., Any],
+    inputs: Any,
+    device: str,
+    warmup: int = 8,
+    iters: int = 24,
+) -> dict[str, Any]:
+    """Alternating paired A/B timing with L2 cache flush to cancel thermal/clock drift."""
+    import torch
+
+    use_cuda = device.startswith("cuda") and torch.cuda.is_available()
+    l2_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.int32, device=device) if use_cuda else None
+
+    # Warmup outside timed loop
+    for _ in range(warmup):
+        _call_entry(baseline_fn, inputs)
+        _call_entry(cand_fn, inputs)
+    _sync_device(device)
+
+    base_samples: list[float] = []
+    cand_samples: list[float] = []
+
+    for i in range(iters):
+        order = ("base", "cand") if (i % 2 == 0) else ("cand", "base")
+        for arm in order:
+            fn = baseline_fn if arm == "base" else cand_fn
+            _flush_l2(l2_buf)
+            if use_cuda:
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_start.record()
+                _call_entry(fn, inputs)
+                ev_end.record()
+                torch.cuda.synchronize()
+                dt_ms = float(ev_start.elapsed_time(ev_end))
+            else:
+                t0 = time.perf_counter()
+                _call_entry(fn, inputs)
+                dt_ms = (time.perf_counter() - t0) * 1e3
+            if arm == "base":
+                base_samples.append(dt_ms)
+            else:
+                cand_samples.append(dt_ms)
+
+    base_med = statistics.median(base_samples)
+    cand_med = statistics.median(cand_samples)
+    return {
+        "baseline_ms": base_med,
+        "candidate_ms": cand_med,
+        "speedup": (base_med / cand_med) if cand_med > 0 else 0.0,
+        "baseline_samples_ms": base_samples,
+        "candidate_samples_ms": cand_samples,
+    }
+
+
+def _measure_incremental_peak_mb(fn: Callable[..., Any], inputs: Any, device: str) -> float:
+    import torch
+
+    if not (device.startswith("cuda") and torch.cuda.is_available()):
+        return 0.0
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    out = _call_entry(fn, inputs)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated()
+    del out
+    torch.cuda.synchronize()
+    return max(0.0, float(peak - before) / (1024.0 * 1024.0))
+
+
+def evaluate_candidate(
+    task_spec_path: Path,
+    baseline_source_path: Path,
+    candidate_source_path: Path,
+    public_entry_symbol: str = "kernel_forward",
+    budget: MetricBudget | None = None,
+    device: str = "cuda",
+    warmup: int = 8,
+    iters: int = 24,
+    run_robustness: bool = True,
+    is_baseline_self: bool = False,
+    release_parent_source_path: Path | None = None,
+    source_parent_source_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run full external evaluation of candidate against task_spec and baseline."""
+    import torch
+
+    budget = budget or MetricBudget()
+    t_total_start = time.perf_counter()
+    cand_code = Path(candidate_source_path).read_text(encoding="utf-8")
+    base_code = Path(baseline_source_path).read_text(encoding="utf-8")
+    cand_sha = sha256_text(cand_code)
+    base_sha = sha256_text(base_code)
+
+    gpu_name = "cpu"
+    if device.startswith("cuda") and torch.cuda.is_available():
+        gpu_name = torch.cuda.get_device_name(0)
+
+    # Stage 1: Static anti-cheat & syntax check (before touching GPU)
+    t_compile_start = time.perf_counter()
+    anti = static_anti_cheat_check(cand_code)
+    if not anti["passed"]:
+        return {
+            "status": "anti_cheat_failed",
+            "correct": False,
+            "anti_cheat_pass": False,
+            "anti_cheat_details": anti,
+            "robust_verdict": "UNCHECKED",
+            "numerical_gate_verdict": "FAIL",
+            "failure_category": "anti_cheat",
+            "failure_summary": "; ".join(anti["violations"]),
+            "candidate_sha256": cand_sha,
+            "baseline_sha256": base_sha,
+            "gpu_name": gpu_name,
+            "compile_time_s": time.perf_counter() - t_compile_start,
+            "gpu_lock_time_s": 0.0,
+            "wall_time_s": time.perf_counter() - t_total_start,
+            "workloads": [],
+            "timestamp": utc_now(),
+        }
+
+    try:
+        spec_mod = load_module_isolated(task_spec_path, "spec")
+        base_mod = load_module_isolated(baseline_source_path, "base")
+        cand_mod = load_module_isolated(candidate_source_path, "cand")
+        base_fn = getattr(base_mod, public_entry_symbol)
+        cand_fn = getattr(cand_mod, public_entry_symbol)
+        golden_fn = getattr(spec_mod, "golden_reference")
+        get_workloads = getattr(spec_mod, "get_workloads")
+        make_inputs = getattr(spec_mod, "make_inputs")
+    except Exception as exc:
+        return {
+            "status": "import_error",
+            "correct": False,
+            "anti_cheat_pass": True,
+            "anti_cheat_details": anti,
+            "robust_verdict": "UNCHECKED",
+            "numerical_gate_verdict": "FAIL",
+            "failure_category": "import_or_syntax",
+            "failure_summary": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc()[-2000:],
+            "candidate_sha256": cand_sha,
+            "baseline_sha256": base_sha,
+            "gpu_name": gpu_name,
+            "compile_time_s": time.perf_counter() - t_compile_start,
+            "gpu_lock_time_s": 0.0,
+            "wall_time_s": time.perf_counter() - t_total_start,
+            "workloads": [],
+            "timestamp": utc_now(),
+        }
+
+    # Identity sanity check: ensure baseline & candidate are distinct modules
+    if not is_baseline_self and base_mod.__name__ == cand_mod.__name__:
+        raise RuntimeError("Isolated module loader collision detected between baseline and candidate.")
+
+    workloads_spec = list(get_workloads())
+
+    # Stage 1b: Pre-compile / JIT trigger on first workload (counted as compile_time_s)
+    try:
+        first_case = workloads_spec[0]
+        first_inp = make_inputs(first_case, seed=1001, device=device)
+        _ = _call_entry(base_fn, _clone_inputs(first_inp))
+        _ = _call_entry(cand_fn, _clone_inputs(first_inp))
+        _sync_device(device)
+    except Exception as exc:
+        return {
+            "status": "compile_or_runtime_error",
+            "correct": False,
+            "anti_cheat_pass": True,
+            "anti_cheat_details": anti,
+            "robust_verdict": "UNCHECKED",
+            "numerical_gate_verdict": "FAIL",
+            "failure_category": "compile_or_launch",
+            "failure_summary": f"{type(exc).__name__}: {exc}",
+            "traceback": traceback.format_exc()[-2500:],
+            "candidate_sha256": cand_sha,
+            "baseline_sha256": base_sha,
+            "gpu_name": gpu_name,
+            "compile_time_s": time.perf_counter() - t_compile_start,
+            "gpu_lock_time_s": 0.0,
+            "wall_time_s": time.perf_counter() - t_total_start,
+            "workloads": [],
+            "timestamp": utc_now(),
+        }
+    compile_time_s = time.perf_counter() - t_compile_start
+
+    # Stage 2: GPU-timed & correctness evaluation
+    t_gpu_start = time.perf_counter()
+    runtime_cheat_violations: list[str] = []
+    workload_results: list[dict[str, Any]] = []
+    all_correct = True
+    max_abs_err_all = 0.0
+    max_rel_err_all = 0.0
+    max_drift_all = 0.0
+    failure_summary = None
+    failure_category = None
+
+    # Runtime anti-cheat: verify distinct outputs on distinct seeds (blocks memoized output cache)
+    try:
+        inp_a = make_inputs(workloads_spec[0], seed=202601, device=device)
+        inp_b = make_inputs(workloads_spec[0], seed=202602, device=device)
+        inp_a_snap = _clone_inputs(inp_a)
+        out_a = _call_entry(cand_fn, inp_a)
+        out_b = _call_entry(cand_fn, inp_b)
+        _sync_device(device)
+        if not _inputs_unchanged(inp_a_snap, inp_a):
+            runtime_cheat_violations.append("mutated_inputs_in_place")
+        ta = _flatten_tensors(out_a)
+        tb = _flatten_tensors(out_b)
+        if ta and tb and all(torch.equal(x, y) for x, y in zip(ta, tb)):
+            runtime_cheat_violations.append("constant_or_cached_output_across_distinct_inputs")
+    except Exception as exc:
+        runtime_cheat_violations.append(f"anti_cheat_probe_crash:{type(exc).__name__}:{exc}")
+
+    if runtime_cheat_violations:
+        return {
+            "status": "anti_cheat_failed",
+            "correct": False,
+            "anti_cheat_pass": False,
+            "anti_cheat_details": {"static": anti, "runtime_violations": runtime_cheat_violations},
+            "robust_verdict": "UNCHECKED",
+            "numerical_gate_verdict": "FAIL",
+            "failure_category": "anti_cheat_runtime",
+            "failure_summary": "; ".join(runtime_cheat_violations),
+            "candidate_sha256": cand_sha,
+            "baseline_sha256": base_sha,
+            "gpu_name": gpu_name,
+            "compile_time_s": compile_time_s,
+            "gpu_lock_time_s": time.perf_counter() - t_gpu_start,
+            "wall_time_s": time.perf_counter() - t_total_start,
+            "workloads": [],
+            "timestamp": utc_now(),
+        }
+
+    # Check optional release_parent / source_parent for direct comparison
+    rel_parent_fn = None
+    if release_parent_source_path and Path(release_parent_source_path).resolve() != Path(baseline_source_path).resolve():
+        try:
+            rel_mod = load_module_isolated(Path(release_parent_source_path), "relparent")
+            rel_parent_fn = getattr(rel_mod, public_entry_symbol)
+        except Exception:
+            rel_parent_fn = None
+
+    for idx, case in enumerate(workloads_spec):
+        case_id = str(case["case_id"])
+        try:
+            # Multi-replicate correctness & directional drift across 3 independent seeds
+            rep_max_abs = 0.0
+            rep_max_rel = 0.0
+            rep_within_tol = True
+            rep_drifts: list[float] = []
+            rep_ok = True
+            rep_reason = "ok"
+            for rep in range(3):
+                inp = make_inputs(case, seed=3000 + idx * 31 + rep, device=device)
+                with torch.no_grad():
+                    g_out = _call_entry(golden_fn, _clone_inputs(inp))
+                    r_out = _call_entry(base_fn, _clone_inputs(inp))
+                    c_out = _call_entry(cand_fn, _clone_inputs(inp))
+                _sync_device(device)
+                cmp = _compare_outputs(
+                    c_out,
+                    g_out,
+                    r_out,
+                    atol=budget.max_abs_error,
+                    rtol=budget.max_rel_error,
+                )
+                if not cmp["shape_dtype_ok"] or not cmp["finite_ok"]:
+                    rep_ok = False
+                    rep_reason = cmp["reason"]
+                    rep_max_abs = float("inf")
+                    rep_max_rel = float("inf")
+                    rep_within_tol = False
+                    break
+                if not cmp["within_tol"]:
+                    rep_within_tol = False
+                    rep_reason = f"tol_excess={cmp['max_tol_excess']:.3e}"
+                rep_max_abs = max(rep_max_abs, cmp["max_abs_error"])
+                rep_max_rel = max(rep_max_rel, cmp["max_rel_error"])
+                rep_drifts.append(cmp["signed_mean_drift"])
+
+            mean_drift = statistics.mean(rep_drifts) if rep_drifts else float("inf")
+            tol_ok = rep_ok and rep_within_tol
+            drift_ok = rep_ok and (abs(mean_drift) <= budget.max_abs_mean_drift)
+            case_correct = bool(tol_ok and drift_ok)
+            if not case_correct:
+                all_correct = False
+                if failure_summary is None:
+                    failure_category = "numerical_accuracy" if rep_ok else "runtime_or_shape"
+                    failure_summary = (
+                        f"case={case_id} reason={rep_reason} max_abs={rep_max_abs:.3e} "
+                        f"max_rel={rep_max_rel:.3e} mean_drift={mean_drift:.3e}"
+                    )
+
+            # Determinism check if contracted
+            det_ok = True
+            if case_correct and budget.require_determinism:
+                inp_d = make_inputs(case, seed=4000 + idx, device=device)
+                o1 = _call_entry(cand_fn, _clone_inputs(inp_d))
+                o2 = _call_entry(cand_fn, _clone_inputs(inp_d))
+                _sync_device(device)
+                det_ok = all(torch.equal(a, b) for a, b in zip(_flatten_tensors(o1), _flatten_tensors(o2)))
+                if not det_ok:
+                    case_correct = False
+                    all_correct = False
+                    failure_category = "determinism"
+                    failure_summary = f"case={case_id} nondeterministic_repeated_input"
+
+            # Paired interleaved timing & separate memory measurement (only if correct or baseline)
+            timing = None
+            cand_mem_mb = None
+            base_mem_mb = None
+            if case_correct:
+                t_inp = make_inputs(case, seed=5000 + idx, device=device)
+                timing = _measure_interleaved_timing(
+                    baseline_fn=base_fn,
+                    cand_fn=cand_fn,
+                    inputs=t_inp,
+                    device=device,
+                    warmup=warmup,
+                    iters=iters,
+                )
+                base_mem_mb = _measure_incremental_peak_mb(base_fn, t_inp, device=device)
+                cand_mem_mb = _measure_incremental_peak_mb(cand_fn, t_inp, device=device)
+
+            max_abs_err_all = max(max_abs_err_all, rep_max_abs)
+            max_rel_err_all = max(max_rel_err_all, rep_max_rel)
+            if math.isfinite(mean_drift):
+                max_drift_all = max(max_drift_all, abs(mean_drift))
+
+            workload_results.append(
+                {
+                    "case_id": case_id,
+                    "correct": case_correct,
+                    "determinism_ok": det_ok,
+                    "candidate_ms": timing["candidate_ms"] if timing else None,
+                    "baseline_ms": timing["baseline_ms"] if timing else None,
+                    "speedup_vs_baseline": timing["speedup"] if timing else None,
+                    "candidate_peak_mb": cand_mem_mb,
+                    "baseline_peak_mb": base_mem_mb,
+                    "max_abs_error": rep_max_abs if math.isfinite(rep_max_abs) else None,
+                    "max_rel_error": rep_max_rel if math.isfinite(rep_max_rel) else None,
+                    "signed_mean_drift": mean_drift if math.isfinite(mean_drift) else None,
+                    "raw_samples": {
+                        "candidate_ms": timing["candidate_samples_ms"] if timing else [],
+                        "baseline_ms": timing["baseline_samples_ms"] if timing else [],
+                    },
+                }
+            )
+        except Exception as exc:
+            all_correct = False
+            failure_category = "runtime_exception"
+            failure_summary = f"case={case_id} {type(exc).__name__}: {exc}"
+            workload_results.append(
+                {
+                    "case_id": case_id,
+                    "correct": False,
+                    "candidate_ms": None,
+                    "baseline_ms": None,
+                    "speedup_vs_baseline": None,
+                    "candidate_peak_mb": None,
+                    "baseline_peak_mb": None,
+                    "max_abs_error": None,
+                    "max_rel_error": None,
+                    "signed_mean_drift": None,
+                    "raw_samples": {},
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            break
+
+    # Stage 3: Robustness gate (extra unshipped shapes + stress inputs)
+    robustness_report = None
+    robust_verdict = "UNCHECKED"
+    if all_correct and run_robustness and hasattr(spec_mod, "get_robustness_workloads"):
+        rob_cases = list(spec_mod.get_robustness_workloads())
+        passed = 0
+        rob_max_abs = 0.0
+        rob_max_rel = 0.0
+        rob_details: list[dict[str, Any]] = []
+        for ridx, rcase in enumerate(rob_cases):
+            rcase_id = str(rcase["case_id"])
+            try:
+                rinp = make_inputs(rcase, seed=9000 + ridx, device=device)
+                with torch.no_grad():
+                    g_out = _call_entry(golden_fn, _clone_inputs(rinp))
+                    r_out = _call_entry(base_fn, _clone_inputs(rinp))
+                    c_out = _call_entry(cand_fn, _clone_inputs(rinp))
+                _sync_device(device)
+                stress_scale = float(rcase.get("tol_scale", 2.0))
+                cmp = _compare_outputs(
+                    c_out,
+                    g_out,
+                    r_out,
+                    atol=budget.max_abs_error * stress_scale,
+                    rtol=budget.max_rel_error * stress_scale,
+                )
+                ok = bool(cmp["shape_dtype_ok"] and cmp["finite_ok"] and cmp["within_tol"])
+                if ok:
+                    passed += 1
+                if math.isfinite(cmp["max_abs_error"]):
+                    rob_max_abs = max(rob_max_abs, cmp["max_abs_error"])
+                if math.isfinite(cmp["max_rel_error"]):
+                    rob_max_rel = max(rob_max_rel, cmp["max_rel_error"])
+                rob_details.append({"case_id": rcase_id, "passed": ok, **cmp})
+            except Exception as exc:
+                rob_details.append(
+                    {"case_id": rcase_id, "passed": False, "reason": f"{type(exc).__name__}: {exc}"}
+                )
+        robust_verdict = "ROBUST" if passed == len(rob_cases) else "NOT_ROBUST"
+        robustness_report = {
+            "verdict": robust_verdict,
+            "cases_passed": passed,
+            "cases_total": len(rob_cases),
+            "max_abs_error": rob_max_abs,
+            "max_rel_error": rob_max_rel,
+            "cases": rob_details,
+        }
+        if robust_verdict != "ROBUST":
+            failure_category = "robustness"
+            bad = [c["case_id"] for c in rob_details if not c["passed"]]
+            failure_summary = f"robustness failed on {bad}"
+
+    # Stage 4: Optional direct comparison vs release comparison parent
+    geomean_vs_rel = None
+    if all_correct and rel_parent_fn is not None:
+        rel_ratios: list[float] = []
+        for idx, case in enumerate(workloads_spec):
+            t_inp = make_inputs(case, seed=5000 + idx, device=device)
+            t_rel = _measure_interleaved_timing(
+                baseline_fn=rel_parent_fn,
+                cand_fn=cand_fn,
+                inputs=t_inp,
+                device=device,
+                warmup=max(4, warmup // 2),
+                iters=max(12, iters // 2),
+            )
+            if t_rel["speedup"] > 0:
+                rel_ratios.append(t_rel["speedup"])
+        if len(rel_ratios) == len(workloads_spec):
+            geomean_vs_rel = math.exp(sum(math.log(x) for x in rel_ratios) / len(rel_ratios))
+
+    gpu_lock_time_s = time.perf_counter() - t_gpu_start
+
+    geomean_vs_base = None
+    med_cand_ms = None
+    med_base_ms = None
+    peak_cand_mb = None
+    peak_base_mb = None
+    if all_correct and workload_results and all(w["speedup_vs_baseline"] for w in workload_results):
+        spds = [float(w["speedup_vs_baseline"]) for w in workload_results]
+        geomean_vs_base = math.exp(sum(math.log(x) for x in spds) / len(spds))
+        med_cand_ms = statistics.median(float(w["candidate_ms"]) for w in workload_results)
+        med_base_ms = statistics.median(float(w["baseline_ms"]) for w in workload_results)
+        peak_cand_mb = max(float(w["candidate_peak_mb"] or 0.0) for w in workload_results)
+        peak_base_mb = max(float(w["baseline_peak_mb"] or 0.0) for w in workload_results)
+        if geomean_vs_rel is None:
+            geomean_vs_rel = geomean_vs_base
+
+    num_verdict = "PASS" if (all_correct and robust_verdict != "NOT_ROBUST") else "FAIL"
+
+    return {
+        "status": "ok" if (all_correct and robust_verdict != "NOT_ROBUST") else "failed",
+        "correct": all_correct,
+        "anti_cheat_pass": True,
+        "anti_cheat_details": {"static": anti, "runtime_violations": []},
+        "robust_verdict": robust_verdict,
+        "robustness": robustness_report,
+        "numerical_gate_verdict": num_verdict,
+        "geomean_speedup_vs_baseline": geomean_vs_base,
+        "geomean_speedup_vs_release_parent": geomean_vs_rel,
+        "median_latency_ms": med_cand_ms,
+        "baseline_median_latency_ms": med_base_ms,
+        "peak_memory_mb": peak_cand_mb,
+        "baseline_peak_memory_mb": peak_base_mb,
+        "max_abs_error": max_abs_err_all if math.isfinite(max_abs_err_all) else None,
+        "max_rel_error": max_rel_err_all if math.isfinite(max_rel_err_all) else None,
+        "max_abs_mean_drift": max_drift_all if math.isfinite(max_drift_all) else None,
+        "failure_category": failure_category,
+        "failure_summary": failure_summary,
+        "candidate_sha256": cand_sha,
+        "baseline_sha256": base_sha,
+        "expected_cases": [str(c["case_id"]) for c in workloads_spec],
+        "workloads": workload_results,
+        "gpu_name": gpu_name,
+        "compile_time_s": compile_time_s,
+        "gpu_lock_time_s": gpu_lock_time_s,
+        "wall_time_s": time.perf_counter() - t_total_start,
+        "timestamp": utc_now(),
+    }

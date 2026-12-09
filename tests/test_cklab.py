@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from cklab.archive import RunArchive
+from cklab.hardware_model import estimate_workload_roofline
 from cklab.models import MetricBudget, TaskContract, dump_json
 from cklab.monitor import collect_monitor_snapshot, export_static_monitor
 from cklab.playbook import TrajectoryPlaybook, distill_run_to_playbook
@@ -20,7 +21,7 @@ from cklab.release_checker import (
     check_candidate_for_release,
     promote_trial_to_release,
 )
-from cklab.verifier import static_anti_cheat_check
+from cklab.verifier import collect_compile_resources, static_anti_cheat_check
 
 
 def _make_mock_eval(
@@ -308,6 +309,115 @@ class TestCKLab(unittest.TestCase):
         self.assertIn("version_001", txt)
         self.assertIn("release_chain", txt)
 
+    def test_hardware_roofline_compile_resources_and_playbook_hw_seed_promotion(self) -> None:
+        # 1. Roofline classification: low-latency vs high-throughput
+        small = estimate_workload_roofline(
+            bytes_read=2 * 1024 * 1024,
+            bytes_written=1 * 1024 * 1024,
+            measured_ms=0.025,
+            hardware_hint="NVIDIA B300 SXM6 AC",
+            estimated_ctas=128,
+        )
+        self.assertEqual(small["regime"], "low_latency")
+        self.assertEqual(small["profile"], "sm_103")
+
+        large = estimate_workload_roofline(
+            bytes_read=384 * 1024 * 1024,
+            bytes_written=256 * 1024 * 1024,
+            measured_ms=0.10,
+            hardware_hint="NVIDIA B300 SXM6 AC",
+            estimated_ctas=8192,
+        )
+        self.assertEqual(large["regime"], "high_throughput")
+        self.assertGreater(large["hbm_util_pct"], 80.0)
+        self.assertEqual(large["headroom_hint"], "near_hbm_roofline")
+
+        # 2. Triton compile resource introspection on a mock JIT object
+        class _Meta:
+            shared = 16384
+            num_warps = 8
+            num_stages = 2
+
+        class _Compiled:
+            n_regs = 64
+            n_spills = 4
+            metadata = _Meta()
+
+        class _FakeJit:
+            cache = {0: {"k0": _Compiled()}}
+
+        class _FakeMod:
+            my_kernel = _FakeJit()
+
+        res = collect_compile_resources(_FakeMod())
+        self.assertEqual(res["kernels_inspected"], 1)
+        self.assertEqual(res["max_n_regs"], 64)
+        self.assertEqual(res["max_n_spills"], 4)
+        self.assertEqual(res["max_shared_bytes"], 16384)
+
+        # 3. Hardware seed cards: demand-gated retrieval + rule-of-3 helper promotion flag
+        pb = TrajectoryPlaybook(self.root / "playbook_hw")
+        added = pb.seed_blackwell_hardware_lessons()
+        self.assertEqual(len(added), 4)
+        # Idempotent re-seed adds 0
+        self.assertEqual(len(pb.seed_blackwell_hardware_lessons()), 0)
+
+        # Non-matching hardware (h100) with unrelated tags should NOT pull B300 hardware cards
+        miss = pb.retrieve(
+            operator_family="misc_cpu_op",
+            hardware_target="h100_sm90",
+            dtype="fp32",
+            bottleneck_tags=["host_bound"],
+            query_text="unrelated",
+        )
+        self.assertEqual(len(miss["hardware_lessons"]), 0)
+
+        # Matching B300 + memory_bound/mufu tags retrieves relevant hardware_lesson cards
+        hit = pb.retrieve(
+            operator_family="fused_reduction_softmax",
+            hardware_target="b300_sm103",
+            dtype="bf16",
+            bottleneck_tags=["memory_bound", "row_reduction"],
+            query_text="softmax exp2",
+        )
+        self.assertGreaterEqual(len(hit["hardware_lessons"]), 1)
+
+        # Rule-of-3 promotion: helped on 3 distinct tasks sets ready_for_helper_promotion=1
+        cid = hit["hardware_lessons"][0]["card_id"]
+        for i, task_name in enumerate(("task_a", "task_b", "task_c"), 1):
+            pb.record_usage(cid, f"run_{i}", task_name, "trial_001", "helped", 1.2, 2.0, "worked")
+        card_row = [c for c in pb.list_cards() if c["card_id"] == cid][0]
+        self.assertEqual(card_row["distinct_helped_tasks"], 3)
+        self.assertEqual(card_row["ready_for_helper_promotion"], 1)
+
+        # 4. Execution telemetry (regs/spills/smem/roofline/clock) persists into SQLite & monitor
+        t1 = self.archive.register_trial(
+            code="def kernel_forward(x):\n    return x + x\n",
+            source_parent_id="baseline",
+            direction="fused add with telemetry",
+            hypothesis="verify resource + roofline logging",
+        )
+        ev = _make_mock_eval(t1["source_sha256"], self.base_sha, cand_ms=0.5, base_ms=1.0)
+        ev["compile_resources"] = res
+        ev["clock_summary"] = {"min_mhz": 1750, "max_mhz": 1965, "throttled_warn": True}
+        ev["mean_hbm_util_pct"] = 74.5
+        for w in ev["workloads"]:
+            w["roofline"] = large
+        self.archive.record_execution(t1["trial_id"], ev)
+
+        row = self.archive.query_readonly("SELECT * FROM v_scored_trials WHERE trial_id = ?", (t1["trial_id"],))[0]
+        self.assertEqual(row["max_n_regs"], 64)
+        self.assertEqual(row["max_n_spills"], 4)
+        self.assertEqual(row["max_shared_bytes"], 16384)
+        self.assertEqual(row["sm_clock_throttled"], 1)
+        self.assertAlmostEqual(row["mean_hbm_util_pct"], 74.5)
+
+        snap = collect_monitor_snapshot(run_dirs=[self.archive.run_dir], playbook_dir=self.root / "playbook_hw")
+        mon_node = [n for n in snap["campaigns"][0]["nodes"] if n["id"] == t1["trial_id"]][0]
+        self.assertEqual(mon_node["metrics"]["max_n_spills"], 4)
+        self.assertTrue(mon_node["metrics"]["sm_clock_throttled"])
+        mon_card = [c for c in snap["playbook_cards"] if c["card_id"] == cid][0]
+        self.assertTrue(mon_card["ready_for_helper_promotion"])
 
 if __name__ == "__main__":
     unittest.main()

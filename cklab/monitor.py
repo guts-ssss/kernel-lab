@@ -128,7 +128,8 @@ def build_cklab_run_graph(
     w_by_exec: dict[str, list[dict[str, Any]]] = {}
     for w in arc.query_readonly(
         "SELECT exec_id, case_id, baseline_ms, candidate_ms, speedup_vs_baseline, "
-        "baseline_peak_mb, candidate_peak_mb, max_abs_error, signed_mean_drift, correct "
+        "baseline_peak_mb, candidate_peak_mb, max_abs_error, signed_mean_drift, correct, "
+        "regime, hbm_floor_ms, achieved_tb_s, hbm_util_pct "
         "FROM workload_evals ORDER BY case_id ASC"
     ):
         w_by_exec.setdefault(w["exec_id"], []).append(w)
@@ -230,6 +231,13 @@ def build_cklab_run_graph(
                 "max_abs_mean_drift": t.get("max_abs_mean_drift"),
                 "compile_s": round(float(t["compile_time_s"]), 2) if t.get("compile_time_s") is not None else None,
                 "gpu_lock_s": round(float(t["gpu_lock_time_s"]), 2) if t.get("gpu_lock_time_s") is not None else None,
+                "max_n_regs": t.get("max_n_regs"),
+                "max_n_spills": t.get("max_n_spills"),
+                "max_shared_bytes": t.get("max_shared_bytes"),
+                "mean_hbm_util_pct": t.get("mean_hbm_util_pct"),
+                "sm_clock_min_mhz": t.get("sm_clock_min_mhz"),
+                "sm_clock_max_mhz": t.get("sm_clock_max_mhz"),
+                "sm_clock_throttled": bool(t.get("sm_clock_throttled")),
                 "correct": t.get("correct"),
                 "robust": t.get("robust_verdict"),
                 "anti_cheat": t.get("anti_cheat_pass"),
@@ -610,6 +618,8 @@ def collect_monitor_snapshot(
                     "neutral_count": c["neutral_count"],
                     "hurt_count": c["hurt_count"],
                     "confidence_score": round(float(c["confidence_score"]), 3),
+                "distinct_helped_tasks": int(c.get("distinct_helped_tasks") or 0),
+                "ready_for_helper_promotion": bool(c.get("ready_for_helper_promotion")),
                     "actionable_pattern": c["actionable_pattern"],
                     "pitfalls": c["pitfalls"],
                 }

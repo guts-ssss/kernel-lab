@@ -1065,6 +1065,12 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
       const spdVal = m.speedup_vs_baseline != null ? `${Number(m.speedup_vs_baseline).toFixed(3)}×` : '—';
       const relSpdVal = m.speedup_vs_release_parent != null ? `${Number(m.speedup_vs_release_parent).toFixed(3)}×` : '—';
       const latVal = m.median_ms != null ? `${Number(m.median_ms).toFixed(4)} ms` : '—';
+      const resVal = (m.max_n_regs != null || m.max_n_spills != null || m.max_shared_bytes != null)
+        ? `${m.max_n_regs ?? '-'}r / ${m.max_n_spills ?? 0}sp / ${m.max_shared_bytes ? Math.round(m.max_shared_bytes / 1024) + 'KB' : '0'}`
+        : '—';
+      const roofVal = m.mean_hbm_util_pct != null
+        ? `${Number(m.mean_hbm_util_pct).toFixed(0)}%${m.sm_clock_throttled ? ' (降频警告)' : ''}`
+        : (m.sm_clock_min_mhz ? `${m.sm_clock_min_mhz}-${m.sm_clock_max_mhz}MHz` : '—');
 
       let html = `
         <div class="insp-id-row">
@@ -1072,6 +1078,8 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
           <span class="badge b-muted">${esc(n.status)}</span>
           ${n.is_active ? '<span class="badge b-active">当前默认入口</span>' : ''}
           ${n.is_stepping_stone ? '<span class="badge b-warn">Stepping Stone</span>' : ''}
+          ${m.max_n_spills > 0 ? '<span class="badge b-fail">Spill!</span>' : ''}
+          ${m.sm_clock_throttled ? '<span class="badge b-warn">Clock Throttled</span>' : ''}
         </div>
         <h3 class="insp-title">${esc(n.title || n.direction)}</h3>
         <div class="role-grid">
@@ -1086,6 +1094,8 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
           <div class="m-cell"><div class="m-k">峰值显存</div><div class="m-v">${memVal}</div></div>
           <div class="m-cell"><div class="m-k">正确性 / 鲁棒性门</div><div class="m-v ${m.correct === 0 ? 'fail' : 'ok'}">${m.correct === 1 ? 'PASS' : m.correct === 0 ? 'FAIL' : '—'} · ${esc(m.robust || '—')}</div></div>
           <div class="m-cell"><div class="m-k">最大误差 / 方向漂移</div><div class="m-v" style="font-size:12px;">${m.max_abs_error != null ? Number(m.max_abs_error).toExponential(1) : '—'} / ${m.max_abs_mean_drift != null ? Number(m.max_abs_mean_drift).toExponential(1) : '—'}</div></div>
+          <div class="m-cell"><div class="m-k">编译资源 (regs/spill/smem)</div><div class="m-v ${m.max_n_spills > 0 ? 'fail' : ''}" style="font-size:12.5px;">${resVal}</div></div>
+          <div class="m-cell"><div class="m-k">HBM Roofline / SM 时钟</div><div class="m-v ${m.sm_clock_throttled ? 'fail' : ''}" style="font-size:12.5px;">${roofVal}</div></div>
         </div>
       `;
       if (n.failure_summary) {
@@ -1112,13 +1122,13 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
         return;
       }
       body.innerHTML = `<table class="tbl">
-        <thead><tr><th>Case</th><th class="num">Base ms</th><th class="num">Cand ms</th><th class="num">Speedup</th><th class="num">Peak MB</th></tr></thead>
+        <thead><tr><th>Case</th><th class="num">Base ms</th><th class="num">Cand ms</th><th class="num">Speedup</th><th class="num">Roofline</th></tr></thead>
         <tbody>${ws.map(w => `<tr>
           <td class="mono">${esc(w.case_id)}</td>
           <td class="num">${w.baseline_ms != null ? Number(w.baseline_ms).toFixed(4) : '-'}</td>
           <td class="num">${w.candidate_ms != null ? Number(w.candidate_ms).toFixed(4) : '-'}</td>
           <td class="num" style="color:var(--ink);font-weight:600">${w.speedup_vs_baseline != null ? Number(w.speedup_vs_baseline).toFixed(3) + '×' : '-'}</td>
-          <td class="num">${w.candidate_peak_mb != null ? Number(w.candidate_peak_mb).toFixed(0) : '-'}</td>
+          <td class="num">${w.hbm_util_pct != null ? Number(w.hbm_util_pct).toFixed(0) + '% ' + (w.regime === 'low_latency' ? 'LL' : 'HT') : (w.candidate_peak_mb != null ? Number(w.candidate_peak_mb).toFixed(0) + 'MB' : '-')}</td>
         </tr>`).join('')}</tbody>
       </table>`;
     } else {
@@ -1193,6 +1203,7 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
       host.innerHTML = cards.map(c => `
         <div class="trace-row">
           <span class="badge ${c.card_type === 'winning_transition' ? 'b-trial' : 'b-warn'}">${esc(c.card_type)}</span>
+          ${c.ready_for_helper_promotion ? '<span class="badge b-active" style="margin-left:4px;">可转正 Helper</span>' : ''}
           <span class="mono" style="font-size:11px;color:var(--muted)">${esc(c.card_id)}</span>
           <span class="mono" style="float:right;font-size:11px;color:var(--ink)">conf=${Number(c.confidence_score).toFixed(2)} (+${c.helped_count}/=${c.neutral_count}/-${c.hurt_count})</span>
           <div style="margin-top:3px;font-weight:500;">${esc(c.title)}</div>

@@ -95,11 +95,20 @@ def cmd_playbook_list(args: argparse.Namespace) -> int:
                 "spd_base": c["speedup_vs_baseline"],
                 "conf": round(c["confidence_score"], 3),
                 "usage": f"+{c['helped_count']}/={c['neutral_count']}/-{c['hurt_count']}",
+                "distinct_helped_tasks": c.get("distinct_helped_tasks", 0),
+                "ready_for_helper_promotion": bool(c.get("ready_for_helper_promotion")),
                 "title": c["title"],
             }
             for c in cards
         ]
     )
+    return 0
+
+
+def cmd_playbook_seed_hw(args: argparse.Namespace) -> int:
+    pb = TrajectoryPlaybook(Path(args.playbook_dir))
+    added = pb.seed_blackwell_hardware_lessons()
+    _pp({"playbook_dir": str(pb.playbook_dir), "hardware_cards_added": len(added), "card_ids": added})
     return 0
 
 
@@ -262,6 +271,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl = sub.add_parser("playbook-list")
     p_pl.add_argument("--playbook-dir", required=True)
     p_pl.set_defaults(func=cmd_playbook_list)
+
+    p_ps = sub.add_parser("playbook-seed-hw", help="Seed curated Blackwell B200/B300 hardware_lesson cards into Playbook")
+    p_ps.add_argument("--playbook-dir", required=True)
+    p_ps.set_defaults(func=cmd_playbook_seed_hw)
 
     p_q = sub.add_parser("query")
     p_q.add_argument("--run-dir", required=True)

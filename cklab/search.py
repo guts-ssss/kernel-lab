@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .archive import RunArchive
+from .hardware_model import resolve_hardware_profile
 from .llm import LLMClient, extract_python_code
 from .models import TaskContract, utc_now
 from .playbook import TrajectoryPlaybook, infer_mechanism_tags
@@ -30,41 +31,64 @@ def _format_archive_summary(archive: RunArchive, max_rows: int = 24) -> str:
     rows = archive.query_readonly(
         "SELECT trial_id, source_parent_id, state, correct, robust_verdict, "
         "geomean_speedup_vs_baseline, median_latency_ms, peak_memory_mb, "
+        "max_n_regs, max_n_spills, max_shared_bytes, mean_hbm_util_pct, sm_clock_throttled, "
         "max_abs_error, failure_category, failure_summary, direction, child_count, best_child_speedup "
         "FROM v_scored_trials ORDER BY trial_id ASC"
     )
     if not rows:
         return "(empty archive)"
     lines = [
-        "trial_id | parent | state | ok | robust | spd_vs_base | med_ms | peak_mb | children | direction / error"
+        "trial_id | parent | state | ok | robust | spd_vs_base | med_ms | peak_mb | regs/spills/smem | hbm_util | direction / error"
     ]
     for r in rows[-max_rows:]:
         spd = f"{r['geomean_speedup_vs_baseline']:.3f}x" if r["geomean_speedup_vs_baseline"] is not None else "-"
         ms = f"{r['median_latency_ms']:.3f}" if r["median_latency_ms"] is not None else "-"
         mb = f"{r['peak_memory_mb']:.1f}" if r["peak_memory_mb"] is not None else "-"
+        regs = r.get("max_n_regs")
+        spills = r.get("max_n_spills")
+        smem = r.get("max_shared_bytes")
+        res_s = (
+            f"{regs if regs is not None else '-'}/{spills if spills is not None else '-'}/{f'{smem//1024}KB' if smem else '0'}"
+            if (regs is not None or spills is not None or smem is not None)
+            else "-"
+        )
+        util_s = f"{r['mean_hbm_util_pct']:.0f}%" if r.get("mean_hbm_util_pct") is not None else "-"
+        if r.get("sm_clock_throttled"):
+            util_s += "!clk"
         tail = str(r["direction"] or "")[:75]
         if r["correct"] != 1 and r.get("failure_summary"):
             tail += f" [FAIL({r.get('failure_category')}): {str(r['failure_summary'])[:90]}]"
         lines.append(
             f"{r['trial_id']} | {r['source_parent_id'] or '-'} | {r['state']} | "
             f"{r['correct']} | {r['robust_verdict'] or '-'} | {spd} | {ms} | {mb} | "
-            f"{r['child_count']} | {tail}"
+            f"{res_s} | {util_s} | {tail}"
         )
 
     best = archive.query_readonly("SELECT trial_id, exec_id FROM v_best_correct LIMIT 1")
     if best:
         b_exec = best[0]["exec_id"]
         wrows = archive.query_readonly(
-            "SELECT case_id, candidate_ms, baseline_ms, speedup_vs_baseline, max_abs_error "
+            "SELECT case_id, candidate_ms, baseline_ms, speedup_vs_baseline, max_abs_error, "
+            "regime, hbm_floor_ms, achieved_tb_s, hbm_util_pct "
             "FROM workload_evals WHERE exec_id = ? ORDER BY case_id ASC",
             (b_exec,),
         )
         if wrows:
             lines.append(f"\nPer-workload breakdown of current best (`{best[0]['trial_id']}`):")
             for w in wrows:
+                rf_note = ""
+                if w.get("regime") or w.get("hbm_floor_ms"):
+                    rf_note = (
+                        f", regime={w.get('regime') or '?'}, "
+                        f"hbm_floor={w['hbm_floor_ms']:.4f}ms"
+                        if w.get("hbm_floor_ms") is not None
+                        else f", regime={w.get('regime') or '?'}"
+                    )
+                    if w.get("achieved_tb_s") is not None and w.get("hbm_util_pct") is not None:
+                        rf_note += f" ({w['achieved_tb_s']:.2f} TB/s, {w['hbm_util_pct']:.0f}% roofline)"
                 lines.append(
                     f"  - {w['case_id']}: cand={w['candidate_ms']:.4f}ms, base={w['baseline_ms']:.4f}ms, "
-                    f"speedup={w['speedup_vs_baseline']:.3f}x, max_abs_err={w['max_abs_error']:.2e}"
+                    f"speedup={w['speedup_vs_baseline']:.3f}x, max_abs_err={w['max_abs_error']:.2e}{rf_note}"
                 )
     return "\n".join(lines)
 
@@ -82,12 +106,17 @@ def _controller_propose_llm(
     """Ask the LLM controller to inspect the archive and choose (parent, direction) pairs."""
     n_want = min(batch_size, remaining_budget)
     summary = _format_archive_summary(archive)
+    hw_prof = resolve_hardware_profile(contract.hardware_target)
 
     sys_prompt = (
         "You are the LLM Search Controller of Compounding Kernel Lab (cklab). "
         "You manage an evolutionary lineage archive of GPU kernels and dispatch parallel child coding agents. "
         "You may build on the current best, revisit a slower or failed stepping-stone node to fix/graft it, "
         "or open a fresh root from `baseline` when current branches plateau. "
+        "Before proposing a design, apply the hardware cost model: classify workloads into low-latency "
+        "(dependent round trips / underfilled SMs) vs high-throughput (HBM/L2/MUFU/LDS/register bound), "
+        "reject ideas whose theoretical lower bound is worse than the current best, focus effort on shapes "
+        "with large gap to hbm_floor or non-zero register spills, and avoid chasing already-saturated shapes. "
         "Never suggest reward hacks (no caching outputs, no mutating inputs, no runtime timing/autotune)."
     )
 
@@ -103,7 +132,9 @@ def _controller_propose_llm(
 
     user_prompt = (
         f"Task: `{contract.task_id}` — {contract.name}\n"
-        f"Operator family: `{contract.operator_family}`, Hardware: `{contract.hardware_target}`, dtype: `{contract.dtype}`\n"
+        f"Operator family: `{contract.operator_family}`, Hardware: `{contract.hardware_target}` "
+        f"({hw_prof.name}: {hw_prof.sm_count} SMs, HBM read/write {hw_prof.hbm_read_tb_s}/{hw_prof.hbm_write_tb_s} TB/s, "
+        f"L1 knee ~{hw_prof.l1_knee_kb_per_sm:.0f}KB/SM, STG {hw_prof.stg_bytes_per_cycle_per_sm:.0f}B/cyc/SM), dtype: `{contract.dtype}`\n"
         f"Target entry function: `{contract.public_entry_symbol}`\n"
         f"Primary optimization objective: MAXIMIZE geomean speedup over fixed baseline (endpoint target >= {contract.budget.endpoint_target_speedup:.2f}x) "
         f"while keeping ok=1, robust=ROBUST, and peak memory <= baseline.\n"
@@ -118,12 +149,13 @@ def _controller_propose_llm(
         "Optionally, if you want to run one read-only SQL query against `archive.sqlite` first, return "
         '{"sql_query": "SELECT ..."} (max 1 query step). Otherwise return STRICT JSON:\n'
         "{\n"
-        '  "analysis": "1-2 sentences on current bottleneck",\n'
+        '  "analysis": "1-2 sentences on regime (low-latency vs high-throughput), hbm_floor gap, and register/spill status",\n'
         '  "expansions": [\n'
         "    {\n"
         '      "parent_id": "baseline or an existing trial_id",\n'
         '      "direction": "concise concrete optimization direction",\n'
         '      "hypothesis": "expected bottleneck reduction and why",\n'
+        '      "expected_bound_check": "why this design improves the limiting bound vs current best",\n'
         '      "mechanism_tags": ["tag1", "tag2"],\n'
         '      "cited_card_ids": ["card_... if adapted from playbook else empty"]\n'
         "    }\n"

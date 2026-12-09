@@ -93,6 +93,13 @@ CREATE TABLE executions (
     wall_time_s REAL,
     compile_time_s REAL,
     gpu_lock_time_s REAL,
+    max_n_regs INTEGER,
+    max_n_spills INTEGER,
+    max_shared_bytes INTEGER,
+    mean_hbm_util_pct REAL,
+    sm_clock_min_mhz INTEGER,
+    sm_clock_max_mhz INTEGER,
+    sm_clock_throttled INTEGER NOT NULL DEFAULT 0,
     result_path TEXT NOT NULL,
     created_at TEXT NOT NULL,
     FOREIGN KEY (trial_id) REFERENCES trials(trial_id)
@@ -111,6 +118,10 @@ CREATE TABLE workload_evals (
     max_rel_error REAL,
     signed_mean_drift REAL,
     correct INTEGER NOT NULL,
+    regime TEXT,
+    hbm_floor_ms REAL,
+    achieved_tb_s REAL,
+    hbm_util_pct REAL,
     raw_samples_json TEXT NOT NULL,
     PRIMARY KEY (exec_id, case_id),
     FOREIGN KEY (exec_id) REFERENCES executions(exec_id)
@@ -190,6 +201,13 @@ SELECT
     e.failure_summary,
     e.compile_time_s,
     e.gpu_lock_time_s,
+    e.max_n_regs,
+    e.max_n_spills,
+    e.max_shared_bytes,
+    e.mean_hbm_util_pct,
+    e.sm_clock_min_mhz,
+    e.sm_clock_max_mhz,
+    e.sm_clock_throttled,
     (SELECT COUNT(*) FROM trials c WHERE c.source_parent_id = t.trial_id) AS child_count,
     (SELECT MAX(e2.geomean_speedup_vs_baseline)
      FROM trials c2
@@ -477,6 +495,8 @@ class RunArchive:
             if stage == "qualification" and new_state == "screen-passed" and num_verdict in ("PASS", "WARN_SCOPED"):
                 new_state = "qualified"
 
+            comp_res = eval_payload.get("compile_resources") or {}
+            clk_sum = eval_payload.get("clock_summary") or {}
             ev = {
                 "event_type": "execution_recorded",
                 "exec_id": exec_id,
@@ -504,6 +524,13 @@ class RunArchive:
                 "wall_time_s": eval_payload.get("wall_time_s"),
                 "compile_time_s": eval_payload.get("compile_time_s"),
                 "gpu_lock_time_s": eval_payload.get("gpu_lock_time_s"),
+                "max_n_regs": comp_res.get("max_n_regs"),
+                "max_n_spills": comp_res.get("max_n_spills"),
+                "max_shared_bytes": comp_res.get("max_shared_bytes"),
+                "mean_hbm_util_pct": eval_payload.get("mean_hbm_util_pct"),
+                "sm_clock_min_mhz": clk_sum.get("min_mhz"),
+                "sm_clock_max_mhz": clk_sum.get("max_mhz"),
+                "sm_clock_throttled": bool(clk_sum.get("throttled_warn", False)),
                 "result_path": str(result_path),
                 "workloads": eval_payload.get("workloads", []),
                 "robustness": eval_payload.get("robustness"),
@@ -628,7 +655,7 @@ class RunArchive:
                     )
                 elif et == "execution_recorded":
                     conn.execute(
-                        "INSERT OR REPLACE INTO executions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT OR REPLACE INTO executions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             ev["exec_id"],
                             ev["trial_id"],
@@ -655,13 +682,21 @@ class RunArchive:
                             ev.get("wall_time_s"),
                             ev.get("compile_time_s"),
                             ev.get("gpu_lock_time_s"),
+                            ev.get("max_n_regs"),
+                            ev.get("max_n_spills"),
+                            ev.get("max_shared_bytes"),
+                            ev.get("mean_hbm_util_pct"),
+                            ev.get("sm_clock_min_mhz"),
+                            ev.get("sm_clock_max_mhz"),
+                            1 if ev.get("sm_clock_throttled") else 0,
                             ev["result_path"],
                             ev["created_at"],
                         ),
                     )
                     for w in ev.get("workloads", []):
+                        rf = w.get("roofline") or {}
                         conn.execute(
-                            "INSERT OR REPLACE INTO workload_evals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "INSERT OR REPLACE INTO workload_evals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (
                                 ev["exec_id"],
                                 ev["trial_id"],
@@ -675,6 +710,10 @@ class RunArchive:
                                 w.get("max_rel_error"),
                                 w.get("signed_mean_drift"),
                                 1 if w.get("correct") else 0,
+                                rf.get("regime"),
+                                rf.get("hbm_floor_ms"),
+                                rf.get("achieved_tb_s"),
+                                rf.get("hbm_util_pct"),
                                 json.dumps(w.get("raw_samples", [])),
                             ),
                         )

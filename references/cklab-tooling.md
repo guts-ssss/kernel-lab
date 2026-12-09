@@ -7,10 +7,11 @@
 | Module | Purpose |
 |---|---|
 | `cklab/archive.py` | Immutable source snapshots, append-only `ledger.jsonl`, atomic read-only `archive.sqlite` (enforced via `set_authorizer`), canonical `trial_001` / `exec_001` / `version_001` IDs, three comparison roles, `CONTINUATION.md`. |
-| `cklab/verifier.py` | External checks outside the LLM: static AST & runtime anti-cheat, independent high-precision golden correctness, elementwise magnitude + directional-drift dual gate, robustness stress workloads, interleaved L2-flush paired timing, separate incremental peak memory. |
+| `cklab/hardware_model.py` | Reference GPU throughput profiles (B300/B200/H200/H100), low-latency vs high-throughput regime classification, HBM roofline floor estimation, and curated Blackwell `hardware_lesson` seed cards. |
+| `cklab/verifier.py` | External checks outside the LLM: static AST & runtime anti-cheat, independent high-precision golden correctness, elementwise magnitude + directional-drift dual gate, robustness stress workloads (plus automatic `M=0`, `M=1`, non-contiguous stride probes), rotating cold-L2 paired timing with SM clock throttling check, compiled register/spill/shared-memory inspection, and separate incremental peak memory. |
 | `cklab/release_checker.py` | Mechanical release auditor & 4-stage transition (`qualified -> sealed -> activation-pending -> released`) with fresh-process public entry verification and raw-sample budget recomputation. |
-| `cklab/playbook.py` | Distills completed runs into structured `TrajectoryCard` items (`winning_transition`, `stepping_stone`, `anti_pattern`), supports contamination-isolated cross-task retrieval (`exclude_task_ids` / `exclude_run_ids`), and records closed-loop empirical feedback (`usage.jsonl`) to evolve card confidence. |
-| `cklab/search.py` | Stateless LLM Controller (`Query` RO SQL + parallel `Expand`) & UCB baseline, parallel child code generation with pre-GPU static self-repair, code-hash dedup, and Warm Restart from ledger. |
+| `cklab/playbook.py` | Distills completed runs into structured `TrajectoryCard` items (`winning_transition`, `stepping_stone`, `anti_pattern`, demand-gated `hardware_lesson`), supports contamination-isolated cross-task retrieval (`exclude_task_ids` / `exclude_run_ids`), tracks closed-loop empirical feedback (`usage.jsonl`), and flags cards verified across ≥3 distinct tasks as `ready_for_helper_promotion`. |
+| `cklab/search.py` | Stateless LLM Controller (`Query` RO SQL + hardware cost-model/roofline awareness + parallel `Expand`) & UCB baseline, parallel child code generation with pre-GPU static self-repair, code-hash dedup, and Warm Restart from ledger. |
 | `cklab/gpu_worker.py` & `cklab/hyperpod.py` | Persistent GPU evaluation worker over a shared filesystem queue (decoupling compilation/import from exclusive GPU lock) plus optional remote cluster launcher. |
 | `cklab/monitor.py` & `cklab/monitor_ui.html` | Real-time localhost monitoring dashboard (5s polling) and self-contained static HTML exporter rendering the Trial/Version relationship flowchart (`derives`, `sealed_as`, `release_chain`, `informs`, `rolled_back`), three-role inspector, per-workload table, and source diffs. Supports both `cklab` runs and classic `kernel-lab/campaign-state@1` JSON files. |
 
@@ -30,6 +31,9 @@ OPENAI_API_KEY=... python3 -m cklab.cli search \
 
 # 3. Distill verified trajectories into the shared cross-task Playbook
 python3 -m cklab.cli distill --run-dir runs/exp1_source --playbook-dir playbook --use-llm
+
+# Optional: seed demand-gated Blackwell B200/B300 hardware_lesson cards
+python3 -m cklab.cli playbook-seed-hw --playbook-dir playbook
 
 # 4. Reuse distilled cards on a DIFFERENT operator with strict contamination isolation
 python3 -m cklab.cli init-run \

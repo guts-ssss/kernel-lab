@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .archive import RunArchive
+from .hardware_model import build_blackwell_hardware_seed_cards
 from .models import sha256_text, utc_now
 
 PLAYBOOK_SCHEMA_SQL = """
@@ -52,6 +53,8 @@ CREATE TABLE cards (
     neutral_count INTEGER NOT NULL DEFAULT 0,
     hurt_count INTEGER NOT NULL DEFAULT 0,
     confidence_score REAL NOT NULL DEFAULT 1.0,
+    distinct_helped_tasks INTEGER NOT NULL DEFAULT 0,
+    ready_for_helper_promotion INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -192,6 +195,10 @@ class TrajectoryPlaybook:
             self._rebuild_db_unlocked()
         return added
 
+    def seed_blackwell_hardware_lessons(self) -> list[str]:
+        """Idempotently load curated Blackwell B200/B300 hardware_lesson cards into Playbook."""
+        return self.add_cards(build_blackwell_hardware_seed_cards())
+
     def record_usage(
         self,
         card_id: str,
@@ -237,6 +244,7 @@ class TrajectoryPlaybook:
         try:
             conn.executescript(PLAYBOOK_SCHEMA_SQL)
             usage_stats: dict[str, dict[str, int]] = {}
+            helped_tasks_by_card: dict[str, set[str]] = {}
             for u in self._iter_jsonl(self.usage_ledger):
                 conn.execute(
                     "INSERT OR REPLACE INTO card_usage VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -255,14 +263,20 @@ class TrajectoryPlaybook:
                 )
                 st = usage_stats.setdefault(u["card_id"], {"helped": 0, "neutral": 0, "hurt": 0})
                 st[u["outcome"]] = st.get(u["outcome"], 0) + 1
+                if u["outcome"] == "helped":
+                    helped_tasks_by_card.setdefault(u["card_id"], set()).add(str(u["target_task_id"]))
 
             for c in self._iter_jsonl(self.cards_ledger):
                 st = usage_stats.get(c["card_id"], {"helped": 0, "neutral": 0, "hurt": 0})
                 helped, neutral, hurt = st["helped"], st["neutral"], st["hurt"]
+                distinct_tasks = len(helped_tasks_by_card.get(c["card_id"], set()))
+                # Rule of 3 (from SGLang JIT skill): promote a pattern to a shared helper once
+                # empirically verified across >= 3 distinct tasks with more wins than regressions.
+                ready_promote = 1 if (distinct_tasks >= 3 and helped > hurt) else 0
                 # Laplace-smoothed empirical confidence in [0.2, 2.0]
                 conf = (1.5 + 1.2 * helped + 0.3 * neutral) / (1.5 + helped + neutral + 1.5 * hurt)
                 conn.execute(
-                    "INSERT OR REPLACE INTO cards VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO cards VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         c["card_id"],
                         c["card_type"],
@@ -286,6 +300,8 @@ class TrajectoryPlaybook:
                         neutral,
                         hurt,
                         conf,
+                        distinct_tasks,
+                        ready_promote,
                         c["created_at"],
                     ),
                 )
@@ -330,6 +346,7 @@ class TrajectoryPlaybook:
         max_winning: int = 4,
         max_stepping: int = 2,
         max_anti: int = 3,
+        max_hardware: int = 2,
     ) -> dict[str, list[dict[str, Any]]]:
         """Retrieve relevant cross-task cards with strict contamination exclusion."""
         if not self.db_path.exists():
@@ -345,6 +362,19 @@ class TrajectoryPlaybook:
             if c["source_task_id"] in excl_tasks or c["source_run_id"] in excl_runs:
                 continue
             score = 0.0
+            c_btags = set(json.loads(c["bottleneck_tags_json"] or "[]"))
+            c_mtags = set(json.loads(c["mechanism_tags_json"] or "[]"))
+            # Keep hardware_lesson cards strictly demand-gated (prevent prompt bloat per §6.2):
+            # require matching hardware family AND at least one overlapping bottleneck/query signal.
+            if c["card_type"] == "hardware_lesson":
+                hw_match = (
+                    c["hardware_target"].lower() == hardware_target.lower()
+                    or any(tok in c["hardware_target"].lower() for tok in hardware_target.lower().split("_") if len(tok) >= 3)
+                )
+                tag_overlap = len(btags & c_btags)
+                q_hit = any(tok in (c["title"] + " " + " ".join(c_btags) + " " + " ".join(c_mtags)).lower() for tok in q_tokens if len(tok) > 2)
+                if not (hw_match and (tag_overlap > 0 or q_hit)):
+                    continue
             if c["hardware_target"].lower() == hardware_target.lower():
                 score += 2.0
             elif any(tok in c["hardware_target"].lower() for tok in hardware_target.lower().split("_")):
@@ -355,8 +385,6 @@ class TrajectoryPlaybook:
                 score += 1.2
             if c["dtype"].lower() == dtype.lower():
                 score += 0.6
-            c_btags = set(json.loads(c["bottleneck_tags_json"] or "[]"))
-            c_mtags = set(json.loads(c["mechanism_tags_json"] or "[]"))
             score += 1.0 * len(btags & c_btags)
             if q_tokens:
                 blob = (
@@ -380,11 +408,13 @@ class TrajectoryPlaybook:
             scored.append((score, c_out))
 
         scored.sort(key=lambda x: (-x[0], -(x[1].get("speedup_vs_baseline") or 0.0)))
-        winning = [c for _, c in scored if c["card_type"] in ("winning_transition", "hardware_lesson")][:max_winning]
+        winning = [c for _, c in scored if c["card_type"] == "winning_transition"][:max_winning]
+        hardware = [c for _, c in scored if c["card_type"] == "hardware_lesson"][:max_hardware]
         stepping = [c for _, c in scored if c["card_type"] == "stepping_stone"][:max_stepping]
         anti = [c for _, c in scored if c["card_type"] == "anti_pattern"][:max_anti]
         return {
             "winning": winning,
+            "hardware_lessons": hardware,
             "stepping_stones": stepping,
             "anti_patterns": anti,
         }
@@ -392,7 +422,8 @@ class TrajectoryPlaybook:
     def format_for_prompt(self, retrieved: dict[str, list[dict[str, Any]]], include_code: bool = True) -> str:
         """Render compact cross-task trajectory cards for LLM Controller / Child prompts."""
         blocks: list[str] = []
-        all_empty = not (retrieved["winning"] or retrieved["stepping_stones"] or retrieved["anti_patterns"])
+        hw_list = retrieved.get("hardware_lessons") or []
+        all_empty = not (retrieved["winning"] or hw_list or retrieved["stepping_stones"] or retrieved["anti_patterns"])
         if all_empty:
             return ""
 
@@ -420,6 +451,15 @@ class TrajectoryPlaybook:
                 if include_code and c.get("code_snippet"):
                     snippet = "\n    ".join(c["code_snippet"].splitlines()[:22])
                     blocks.append(f"  - Key code pattern:\n    ```python\n    {snippet}\n    ```")
+
+        if hw_list:
+            blocks.append("\n### Hardware Architecture Priors (Matched on Demand)")
+            for c in hw_list:
+                blocks.append(
+                    f"- [{c['card_id']}] **{c['title']}** (target=`{c['hardware_target']}`)\n"
+                    f"  - Guidance: {c['actionable_pattern']}\n"
+                    f"  - Pitfall: {c['pitfalls']}"
+                )
 
         if retrieved["stepping_stones"]:
             blocks.append("\n### Stepping-Stone Paths (Temporary Dip -> Later Breakthrough)")

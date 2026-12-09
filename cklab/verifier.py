@@ -9,11 +9,13 @@ import ast
 import importlib.util
 import math
 import statistics
+import subprocess
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
 
+from .hardware_model import estimate_workload_roofline, tensor_bytes
 from .models import MetricBudget, sha256_file, sha256_text, utc_now
 
 FORBIDDEN_IMPORT_ROOTS = {
@@ -269,6 +271,178 @@ def _flush_l2(l2_buf: Any) -> None:
         l2_buf.zero_()
 
 
+def _query_sm_clock_mhz() -> int | None:
+    """Read current GPU SM clock in MHz via nvidia-smi (non-intrusive; None if unavailable)."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=clocks.current.sm", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode != 0:
+            return None
+        first = proc.stdout.strip().splitlines()[0].strip()
+        return int(float(first))
+    except Exception:
+        return None
+
+
+def collect_compile_resources(cand_mod: Any) -> dict[str, Any]:
+    """Inspect compiled Triton JIT kernels in `cand_mod` for register/spill/shared-memory usage."""
+    kernels: list[dict[str, Any]] = []
+    max_regs: int | None = None
+    max_spills: int | None = None
+    max_shared: int | None = None
+
+    for attr_name in dir(cand_mod):
+        try:
+            obj = getattr(cand_mod, attr_name)
+        except Exception:
+            continue
+        cache = getattr(obj, "cache", None)
+        if not isinstance(cache, dict) or not cache:
+            continue
+        # Triton 3.x stores cache[device_idx][key] = CompiledKernel
+        for dev_bucket in cache.values():
+            entries = dev_bucket.values() if isinstance(dev_bucket, dict) else [dev_bucket]
+            for compiled in entries:
+                n_regs = getattr(compiled, "n_regs", None)
+                n_spills = getattr(compiled, "n_spills", None)
+                meta = getattr(compiled, "metadata", None)
+                shared = getattr(meta, "shared", None) if meta is not None else getattr(compiled, "shared", None)
+                num_warps = getattr(meta, "num_warps", None) if meta is not None else None
+                num_stages = getattr(meta, "num_stages", None) if meta is not None else None
+                if n_regs is None and n_spills is None and shared is None:
+                    continue
+                n_regs_i = int(n_regs) if n_regs is not None else None
+                n_spills_i = int(n_spills) if n_spills is not None else None
+                shared_i = int(shared) if shared is not None else None
+                if n_regs_i is not None:
+                    max_regs = n_regs_i if max_regs is None else max(max_regs, n_regs_i)
+                if n_spills_i is not None:
+                    max_spills = n_spills_i if max_spills is None else max(max_spills, n_spills_i)
+                if shared_i is not None:
+                    max_shared = shared_i if max_shared is None else max(max_shared, shared_i)
+                kernels.append(
+                    {
+                        "name": attr_name,
+                        "n_regs": n_regs_i,
+                        "n_spills": n_spills_i,
+                        "shared_bytes": shared_i,
+                        "num_warps": int(num_warps) if num_warps is not None else None,
+                        "num_stages": int(num_stages) if num_stages is not None else None,
+                    }
+                )
+
+    return {
+        "kernels_inspected": len(kernels),
+        "max_n_regs": max_regs,
+        "max_n_spills": max_spills,
+        "max_shared_bytes": max_shared,
+        "kernels": kernels[:16],
+    }
+
+
+def _make_noncontiguous_inputs(inputs: Any) -> Any:
+    """Build strided non-contiguous views of 2D+ tensors (padded row stride) to catch alignment bugs."""
+    import torch
+
+    if isinstance(inputs, torch.Tensor):
+        if inputs.ndim >= 2 and inputs.shape[-1] > 0:
+            # Add an odd column padding (+7 elements) to break 16B/32B row_stride alignment
+            pad_shape = list(inputs.shape)
+            pad_shape[-1] += 7
+            padded = torch.empty(pad_shape, dtype=inputs.dtype, device=inputs.device)
+            padded[..., : inputs.shape[-1]].copy_(inputs)
+            return padded[..., : inputs.shape[-1]]
+        return inputs.detach().clone()
+    if isinstance(inputs, tuple):
+        return tuple(_make_noncontiguous_inputs(x) for x in inputs)
+    if isinstance(inputs, list):
+        return [_make_noncontiguous_inputs(x) for x in inputs]
+    if isinstance(inputs, dict):
+        return {k: _make_noncontiguous_inputs(v) for k, v in inputs.items()}
+    return inputs
+
+
+def _measure_interleaved_timing(
+    baseline_fn: Callable[..., Any],
+    cand_fn: Callable[..., Any],
+    inputs: Any,
+    device: str,
+    warmup: int = 8,
+    iters: int = 24,
+    input_pool: list[Any] | None = None,
+) -> dict[str, Any]:
+    """Alternating paired A/B timing with L2 cache flush, rotating inputs/outputs, and SM clock tracking."""
+    import torch
+
+    use_cuda = device.startswith("cuda") and torch.cuda.is_available()
+    l2_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.int32, device=device) if use_cuda else None
+    pool = input_pool if (input_pool and len(input_pool) > 0) else [inputs]
+    # Retain rotating output slots across calls so outputs do not reuse one hot L2 buffer
+    out_ring_size = 4
+    base_out_ring: list[Any] = [None] * out_ring_size
+    cand_out_ring: list[Any] = [None] * out_ring_size
+
+    # Warmup outside timed loop
+    for w_i in range(warmup):
+        w_inp = pool[w_i % len(pool)]
+        _call_entry(baseline_fn, w_inp)
+        _call_entry(cand_fn, w_inp)
+    _sync_device(device)
+
+    sm_clock_start = _query_sm_clock_mhz() if use_cuda else None
+    base_samples: list[float] = []
+    cand_samples: list[float] = []
+
+    for i in range(iters):
+        iter_inp = pool[i % len(pool)]
+        ring_idx = i % out_ring_size
+        order = ("base", "cand") if (i % 2 == 0) else ("cand", "base")
+        for arm in order:
+            fn = baseline_fn if arm == "base" else cand_fn
+            _flush_l2(l2_buf)
+            if use_cuda:
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_start.record()
+                out = _call_entry(fn, iter_inp)
+                ev_end.record()
+                torch.cuda.synchronize()
+                dt_ms = float(ev_start.elapsed_time(ev_end))
+            else:
+                t0 = time.perf_counter()
+                out = _call_entry(fn, iter_inp)
+                dt_ms = (time.perf_counter() - t0) * 1e3
+            if arm == "base":
+                base_out_ring[ring_idx] = out
+                base_samples.append(dt_ms)
+            else:
+                cand_out_ring[ring_idx] = out
+                cand_samples.append(dt_ms)
+
+    base_out_ring.clear()
+    cand_out_ring.clear()
+    sm_clock_end = _query_sm_clock_mhz() if use_cuda else None
+    clock_drop_pct = None
+    if sm_clock_start and sm_clock_end and sm_clock_start > 0:
+        clock_drop_pct = round(((sm_clock_start - sm_clock_end) / sm_clock_start) * 100.0, 2)
+
+    base_med = statistics.median(base_samples)
+    cand_med = statistics.median(cand_samples)
+    return {
+        "baseline_ms": base_med,
+        "candidate_ms": cand_med,
+        "speedup": (base_med / cand_med) if cand_med > 0 else 0.0,
+        "baseline_samples_ms": base_samples,
+        "candidate_samples_ms": cand_samples,
+        "sm_clock_start_mhz": sm_clock_start,
+        "sm_clock_end_mhz": sm_clock_end,
+        "sm_clock_drop_pct": clock_drop_pct,
+        "rotated_slots": len(pool),
+    }
 def _measure_interleaved_timing(
     baseline_fn: Callable[..., Any],
     cand_fn: Callable[..., Any],
@@ -579,12 +753,21 @@ def evaluate_candidate(
                     failure_category = "determinism"
                     failure_summary = f"case={case_id} nondeterministic_repeated_input"
 
-            # Paired interleaved timing & separate memory measurement (only if correct or baseline)
+            # Paired interleaved timing (with rotating cold-L2 inputs/outputs) & roofline estimation
             timing = None
             cand_mem_mb = None
             base_mem_mb = None
+            roofline = None
             if case_correct:
                 t_inp = make_inputs(case, seed=5000 + idx, device=device)
+                # Rotate up to 3 input copies when footprint is small (<48 MB) to avoid hot-L2 artifact
+                in_bytes = tensor_bytes(t_inp)
+                n_rot = 3 if (in_bytes > 0 and in_bytes < 48 * 1024 * 1024) else 1
+                rot_pool = [t_inp] + [make_inputs(case, seed=5100 + idx * 17 + r, device=device) for r in range(1, n_rot)]
+                with torch.no_grad():
+                    sample_out = _call_entry(base_fn, _clone_inputs(t_inp))
+                out_bytes = tensor_bytes(sample_out)
+                del sample_out
                 timing = _measure_interleaved_timing(
                     baseline_fn=base_fn,
                     cand_fn=cand_fn,
@@ -592,9 +775,19 @@ def evaluate_candidate(
                     device=device,
                     warmup=warmup,
                     iters=iters,
+                    input_pool=rot_pool,
                 )
+                del rot_pool
                 base_mem_mb = _measure_incremental_peak_mb(base_fn, t_inp, device=device)
                 cand_mem_mb = _measure_incremental_peak_mb(cand_fn, t_inp, device=device)
+                est_ctas = int(case.get("M")) if isinstance(case.get("M"), int) else None
+                roofline = estimate_workload_roofline(
+                    bytes_read=in_bytes,
+                    bytes_written=out_bytes,
+                    measured_ms=timing["candidate_ms"],
+                    hardware_hint=gpu_name,
+                    estimated_ctas=est_ctas,
+                )
 
             max_abs_err_all = max(max_abs_err_all, rep_max_abs)
             max_rel_err_all = max(max_rel_err_all, rep_max_rel)
@@ -614,6 +807,9 @@ def evaluate_candidate(
                     "max_abs_error": rep_max_abs if math.isfinite(rep_max_abs) else None,
                     "max_rel_error": rep_max_rel if math.isfinite(rep_max_rel) else None,
                     "signed_mean_drift": mean_drift if math.isfinite(mean_drift) else None,
+                    "roofline": roofline,
+                    "sm_clock_start_mhz": timing.get("sm_clock_start_mhz") if timing else None,
+                    "sm_clock_end_mhz": timing.get("sm_clock_end_mhz") if timing else None,
                     "raw_samples": {
                         "candidate_ms": timing["candidate_samples_ms"] if timing else [],
                         "baseline_ms": timing["baseline_samples_ms"] if timing else [],
@@ -645,8 +841,22 @@ def evaluate_candidate(
     # Stage 3: Robustness gate (extra unshipped shapes + stress inputs)
     robustness_report = None
     robust_verdict = "UNCHECKED"
-    if all_correct and run_robustness and hasattr(spec_mod, "get_robustness_workloads"):
-        rob_cases = list(spec_mod.get_robustness_workloads())
+    if all_correct and run_robustness:
+        rob_cases = list(spec_mod.get_robustness_workloads()) if hasattr(spec_mod, "get_robustness_workloads") else []
+        # Auto-append built-in boundary probes (M=0 empty, M=1 singleton, non-contiguous strided)
+        # when the spec uses standard (M, N) shape keys and hasn't already defined them.
+        existing_rob_ids = {str(c.get("case_id")) for c in rob_cases}
+        first_w = workloads_spec[0] if workloads_spec else {}
+        if isinstance(first_w.get("M"), int) and isinstance(first_w.get("N"), int):
+            sample_n = int(first_w["N"])
+            for auto_case in (
+                {"case_id": "auto_edge_m0_empty", "M": 0, "N": sample_n, "dist": "normal", "tol_scale": 1.0, "_auto_edge": "empty"},
+                {"case_id": "auto_edge_m1_single", "M": 1, "N": sample_n, "dist": "normal", "tol_scale": 1.5, "_auto_edge": "singleton"},
+                {"case_id": "auto_edge_noncontig_stride", "M": 131, "N": min(sample_n, 2048), "dist": "normal", "tol_scale": 1.5, "_auto_edge": "noncontig"},
+            ):
+                if auto_case["case_id"] not in existing_rob_ids:
+                    rob_cases.append(auto_case)
+
         passed = 0
         rob_max_abs = 0.0
         rob_max_rel = 0.0
@@ -655,20 +865,30 @@ def evaluate_candidate(
             rcase_id = str(rcase["case_id"])
             try:
                 rinp = make_inputs(rcase, seed=9000 + ridx, device=device)
+                if rcase.get("_auto_edge") == "noncontig":
+                    rinp = _make_noncontiguous_inputs(rinp)
                 with torch.no_grad():
                     g_out = _call_entry(golden_fn, _clone_inputs(rinp))
                     r_out = _call_entry(base_fn, _clone_inputs(rinp))
                     c_out = _call_entry(cand_fn, _clone_inputs(rinp))
                 _sync_device(device)
-                stress_scale = float(rcase.get("tol_scale", 2.0))
-                cmp = _compare_outputs(
-                    c_out,
-                    g_out,
-                    r_out,
-                    atol=budget.max_abs_error * stress_scale,
-                    rtol=budget.max_rel_error * stress_scale,
-                )
-                ok = bool(cmp["shape_dtype_ok"] and cmp["finite_ok"] and cmp["within_tol"])
+                # Empty tensor (M=0) check: verify exact shape/dtype/empty without NaN reductions
+                if rcase.get("_auto_edge") == "empty":
+                    ct = _flatten_tensors(c_out)
+                    rt = _flatten_tensors(r_out)
+                    empty_ok = len(ct) == len(rt) and all(tuple(a.shape) == tuple(b.shape) and a.dtype == b.dtype and a.numel() == 0 for a, b in zip(ct, rt))
+                    cmp = {"shape_dtype_ok": empty_ok, "finite_ok": True, "within_tol": empty_ok, "max_abs_error": 0.0, "max_rel_error": 0.0, "reason": "ok" if empty_ok else "empty_shape_or_dtype_mismatch"}
+                    ok = empty_ok
+                else:
+                    stress_scale = float(rcase.get("tol_scale", 2.0))
+                    cmp = _compare_outputs(
+                        c_out,
+                        g_out,
+                        r_out,
+                        atol=budget.max_abs_error * stress_scale,
+                        rtol=budget.max_rel_error * stress_scale,
+                    )
+                    ok = bool(cmp["shape_dtype_ok"] and cmp["finite_ok"] and cmp["within_tol"])
                 if ok:
                     passed += 1
                 if math.isfinite(cmp["max_abs_error"]):
@@ -680,7 +900,7 @@ def evaluate_candidate(
                 rob_details.append(
                     {"case_id": rcase_id, "passed": False, "reason": f"{type(exc).__name__}: {exc}"}
                 )
-        robust_verdict = "ROBUST" if passed == len(rob_cases) else "NOT_ROBUST"
+        robust_verdict = "ROBUST" if (rob_cases and passed == len(rob_cases)) else ("UNCHECKED" if not rob_cases else "NOT_ROBUST")
         robustness_report = {
             "verdict": robust_verdict,
             "cases_passed": passed,
@@ -714,6 +934,26 @@ def evaluate_candidate(
             geomean_vs_rel = math.exp(sum(math.log(x) for x in rel_ratios) / len(rel_ratios))
 
     gpu_lock_time_s = time.perf_counter() - t_gpu_start
+    compile_resources = collect_compile_resources(cand_mod)
+
+    # Summarize SM clock drift & HBM roofline utilization across workloads
+    clocks_obs = [
+        int(v)
+        for w in workload_results
+        for v in (w.get("sm_clock_start_mhz"), w.get("sm_clock_end_mhz"))
+        if v is not None
+    ]
+    clock_summary = {
+        "min_mhz": min(clocks_obs) if clocks_obs else None,
+        "max_mhz": max(clocks_obs) if clocks_obs else None,
+        "throttled_warn": bool(clocks_obs and max(clocks_obs) > 0 and ((max(clocks_obs) - min(clocks_obs)) / max(clocks_obs)) > 0.05),
+    }
+    util_vals = [
+        float(w["roofline"]["hbm_util_pct"])
+        for w in workload_results
+        if isinstance(w.get("roofline"), dict) and w["roofline"].get("hbm_util_pct") is not None
+    ]
+    mean_hbm_util_pct = round(statistics.mean(util_vals), 1) if util_vals else None
 
     geomean_vs_base = None
     med_cand_ms = None
@@ -755,6 +995,9 @@ def evaluate_candidate(
         "baseline_sha256": base_sha,
         "expected_cases": [str(c["case_id"]) for c in workloads_spec],
         "workloads": workload_results,
+        "compile_resources": compile_resources,
+        "clock_summary": clock_summary,
+        "mean_hbm_util_pct": mean_hbm_util_pct,
         "gpu_name": gpu_name,
         "compile_time_s": compile_time_s,
         "gpu_lock_time_s": gpu_lock_time_s,

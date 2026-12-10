@@ -48,6 +48,19 @@ def run_single_eval_request(
     When `lock_during_compile=True`, `gpu_lock_path` wraps the entire evaluation from Stage 1
     through Stage 4 (used by ablation B1 to measure in-lock serialization overhead).
     """
+    # Avoid compiling 6 legacy CUDA architectures (sm_75..sm_120) on every load_inline call
+    # (base container images often pre-set a broad TORCH_CUDA_ARCH_LIST): target only the
+    # active GPU arch so nvcc is ~5-6x faster and sm_80+/sm_100+ intrinsics compile cleanly.
+    if device.startswith("cuda") and not os.environ.get("CKLAB_KEEP_TORCH_CUDA_ARCH_LIST"):
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                maj, minor = torch.cuda.get_device_capability(0)
+                arch_str = f"{maj}.{minor}" if (maj, minor) != (10, 3) else "10.0"
+                os.environ["TORCH_CUDA_ARCH_LIST"] = arch_str
+        except Exception:
+            pass
     req = load_json(req_path)
     budget = MetricBudget.from_dict(req.get("budget") or {})
     effective_lock_during_compile = bool(req.get("lock_during_compile", lock_during_compile))

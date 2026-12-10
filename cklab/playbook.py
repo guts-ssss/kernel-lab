@@ -347,8 +347,17 @@ class TrajectoryPlaybook:
         max_stepping: int = 2,
         max_anti: int = 3,
         max_hardware: int = 2,
+        card_filter: str = "all",
     ) -> dict[str, list[dict[str, Any]]]:
-        """Retrieve relevant cross-task cards with strict contamination exclusion."""
+        """Retrieve relevant cross-task cards with strict contamination exclusion.
+
+        card_filter:
+          - "all": hardware lessons + winning transitions + stepping stones + anti-patterns
+          - "hw_only": only `hardware_lesson` cards (hardware-prior ablation A3)
+          - "trajectory_only": only cross-task distilled trajectory cards
+        """
+        if card_filter not in ("all", "hw_only", "trajectory_only"):
+            raise ValueError(f"Unsupported card_filter: {card_filter!r}")
         if not self.db_path.exists():
             self.rebuild_db()
         all_cards = self.list_cards()
@@ -360,6 +369,10 @@ class TrajectoryPlaybook:
         scored: list[tuple[float, dict[str, Any]]] = []
         for c in all_cards:
             if c["source_task_id"] in excl_tasks or c["source_run_id"] in excl_runs:
+                continue
+            if card_filter == "hw_only" and c["card_type"] != "hardware_lesson":
+                continue
+            if card_filter == "trajectory_only" and c["card_type"] == "hardware_lesson":
                 continue
             score = 0.0
             c_btags = set(json.loads(c["bottleneck_tags_json"] or "[]"))
@@ -419,8 +432,13 @@ class TrajectoryPlaybook:
             "anti_patterns": anti,
         }
 
-    def format_for_prompt(self, retrieved: dict[str, list[dict[str, Any]]], include_code: bool = True) -> str:
-        """Render compact cross-task trajectory cards for LLM Controller / Child prompts."""
+    def format_for_prompt(self, retrieved: dict[str, list[dict[str, Any]]], include_code: bool = False) -> str:
+        """Render compact cross-task trajectory cards for LLM Controller / Child prompts.
+
+        Defaults to `include_code=False` (mechanism-only abstraction) to prevent prompt
+        anchoring to a single prior backend (e.g., locking a Triton-only local optimum)
+        while keeping prompt tokens compact.
+        """
         blocks: list[str] = []
         hw_list = retrieved.get("hardware_lessons") or []
         all_empty = not (retrieved["winning"] or hw_list or retrieved["stepping_stones"] or retrieved["anti_patterns"])
@@ -430,7 +448,10 @@ class TrajectoryPlaybook:
         blocks.append("## Cross-Task Reusable Trajectory Playbook (Verified Empirical Priors)")
         blocks.append(
             "These cards were distilled from verified GPU runs on OTHER operators. "
-            "Treat them as concrete mechanisms and pitfalls to adapt (NOT rigid rules). "
+            "Treat them as backend-agnostic optimization mechanisms and pitfalls to adapt — NEVER as rigid templates. "
+            "If the current backend (e.g., Triton) plateaus below theoretical bandwidth/latency limits, feel free to "
+            "switch backends (e.g., native CUDA C++ via torch.utils.cpp_extension.load_inline) while still honoring "
+            "the hardware and numerical principles below. "
             "When you adopt or adapt a card, include its card_id in cited_card_ids."
         )
 

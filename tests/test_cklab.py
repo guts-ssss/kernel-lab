@@ -6,13 +6,20 @@ kernel-lab/references/evaluation.md.
 from __future__ import annotations
 
 import json
+import concurrent.futures
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from cklab.archive import RunArchive
+from cklab.gpu_worker import run_worker_daemon
 from cklab.hardware_model import estimate_workload_roofline
+from cklab.hyperpod import FSxQueueEvaluator
+from cklab.llm import LLMClient
 from cklab.models import MetricBudget, TaskContract, dump_json
 from cklab.monitor import collect_monitor_snapshot, export_static_monitor
 from cklab.playbook import TrajectoryPlaybook, distill_run_to_playbook
@@ -21,7 +28,13 @@ from cklab.release_checker import (
     check_candidate_for_release,
     promote_trial_to_release,
 )
-from cklab.verifier import collect_compile_resources, static_anti_cheat_check
+from cklab.search import (
+    _controller_propose_llm,
+    _format_archive_summary,
+    audit_ablation_run,
+    run_search_campaign,
+)
+from cklab.verifier import collect_compile_resources, evaluate_candidate, static_anti_cheat_check
 
 
 def _make_mock_eval(
@@ -418,6 +431,510 @@ class TestCKLab(unittest.TestCase):
         self.assertTrue(mon_node["metrics"]["sm_clock_throttled"])
         mon_card = [c for c in snap["playbook_cards"] if c["card_id"] == cid][0]
         self.assertTrue(mon_card["ready_for_helper_promotion"])
+
+    def test_ablation_switches_telemetry_playbook_readonly_dedup_and_seed(self) -> None:
+        # 1. Hardware telemetry toggle: off hides regs/spills/smem & roofline from summary & prompt
+        t1 = self.archive.register_trial(
+            code="def kernel_forward(x):\n    return x + x\n",
+            source_parent_id="baseline",
+            direction="fused add",
+            hypothesis="faster",
+        )
+        ev = _make_mock_eval(t1["source_sha256"], self.base_sha, cand_ms=0.5, base_ms=1.0)
+        ev["compile_resources"] = {"kernels_inspected": 1, "max_n_regs": 72, "max_n_spills": 8, "max_shared_bytes": 16384}
+        ev["mean_hbm_util_pct"] = 66.0
+        for w in ev["workloads"]:
+            w["roofline"] = {"regime": "high_throughput", "hbm_floor_ms": 0.25, "achieved_tb_s": 5.1, "hbm_util_pct": 66.0}
+        self.archive.record_execution(t1["trial_id"], ev)
+
+        sum_on = _format_archive_summary(self.archive, hardware_telemetry=True)
+        sum_off = _format_archive_summary(self.archive, hardware_telemetry=False)
+        self.assertIn("regs/spills/smem", sum_on)
+        self.assertIn("hbm_floor=", sum_on)
+        self.assertNotIn("regs/spills/smem", sum_off)
+        self.assertNotIn("hbm_floor=", sum_off)
+        self.assertNotIn("roofline", sum_off)
+
+        captured_prompts: list[str] = []
+
+        class _CaptureLLM:
+            model = "mock-model"
+            temperature = 0.3
+            seed = 101
+            total_calls = 0
+            total_prompt_tokens = 0
+            total_completion_tokens = 0
+
+            def complete_json(self, user_prompt: str, system: str = "") -> dict:
+                captured_prompts.append(system + "\n" + user_prompt)
+                return {"analysis": "ok", "expansions": [{"parent_id": "baseline", "direction": "d1", "hypothesis": "h1"}]}
+
+        _controller_propose_llm(_CaptureLLM(), self.archive, self.contract, "spec", "", "off", 1, 2, hardware_telemetry=False)
+        _controller_propose_llm(_CaptureLLM(), self.archive, self.contract, "spec", "", "off", 1, 2, hardware_telemetry=True)
+        self.assertNotIn("HBM read/write", captured_prompts[0])
+        self.assertNotIn("hbm_floor", captured_prompts[0])
+        self.assertIn("HBM read/write", captured_prompts[1])
+        self.assertIn("hbm_floor", captured_prompts[1])
+
+        # 2. Playbook card_filter (hw_only vs trajectory_only vs all) & playbook_readonly isolation
+        pb = TrajectoryPlaybook(self.root / "pb_filter")
+        pb.seed_blackwell_hardware_lessons()
+        distill_run_to_playbook(self.archive, pb, llm_client=None)
+        hw_only = pb.retrieve("norm_activation", "b300_sm103", "bf16", ["memory_bound"], exclude_task_ids=["task_other"], card_filter="hw_only")
+        traj_only = pb.retrieve("norm_activation", "b300_sm103", "bf16", ["memory_bound"], exclude_task_ids=["task_other"], card_filter="trajectory_only")
+        self.assertGreaterEqual(len(hw_only["hardware_lessons"]), 1)
+        self.assertEqual(len(hw_only["winning"]), 0)
+        self.assertEqual(len(traj_only["hardware_lessons"]), 0)
+        self.assertGreaterEqual(len(traj_only["winning"]), 1)
+
+        # 3. LLMClient passes seed only when configured
+        with mock.patch("cklab.llm._load_api_key", return_value="dummy-key"):
+            sent_payloads: list[dict] = []
+
+            class _FakeResp:
+                def __enter__(self_inner):
+                    return self_inner
+                def __exit__(self_inner, *a):
+                    return False
+                def read(self_inner):
+                    return json.dumps({"choices": [{"message": {"content": "ok"}}], "usage": {}}).encode("utf-8")
+
+            def _fake_urlopen(req, timeout=10):
+                sent_payloads.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                LLMClient(seed=202).chat([{"role": "user", "content": "hi"}])
+                LLMClient(seed=None).chat([{"role": "user", "content": "hi"}])
+            self.assertEqual(sent_payloads[0].get("seed"), 202)
+            self.assertNotIn("seed", sent_payloads[1])
+
+        # 4. Run search with playbook_readonly=True, dedup not consuming max_trials, and concurrent child dispatch
+        run_b = RunArchive.init_run(
+            run_dir=self.root / "run_beta",
+            run_id="run_beta",
+            contract=TaskContract(
+                task_id="task_beta",
+                name="Beta",
+                operator_family="norm_activation",
+                hardware_target="b300_sm103",
+                dtype="bf16",
+                problem_spec_path=str(self.spec_path),
+                baseline_source_path=str(self.base_path),
+                reference_spec_path=str(self.spec_path),
+                bottleneck_tags=["memory_bound", "fusion"],
+            ),
+            baseline_code=self.base_code,
+            playbook_mode="prior",
+        )
+        cited_id = traj_only["winning"][0]["card_id"]
+        code_variants = [
+            "def kernel_forward(x):\n    return x * 2\n",       # duplicate of baseline -> dedup hit!
+            "def kernel_forward(x):\n    y = x + x\n    return y\n",
+            "def kernel_forward(x):\n    z = (x + x) * 1\n    return z\n",
+        ]
+        code_iter = iter(code_variants)
+        code_lock = threading.Lock()
+
+        class _MockSearchLLM:
+            model = "mock-llm"
+            temperature = 0.3
+            seed = 101
+            total_calls = 0
+            total_prompt_tokens = 0
+            total_completion_tokens = 0
+
+            def complete_json(self, user_prompt: str, system: str = "") -> dict:
+                self.total_calls += 1
+                return {
+                    "analysis": "try two children",
+                    "expansions": [
+                        {"parent_id": "baseline", "direction": "dir_a", "hypothesis": "h_a", "cited_card_ids": [cited_id]},
+                        {"parent_id": "baseline", "direction": "dir_b", "hypothesis": "h_b", "cited_card_ids": [cited_id]},
+                    ],
+                }
+
+            def chat(self, messages: list[dict], max_tokens: int = 4096) -> str:
+                self.total_calls += 1
+                with code_lock:
+                    c = next(code_iter)
+                return f"```python\n{c}```"
+
+        in_eval = 0
+        max_conc_eval = 0
+        eval_lock = threading.Lock()
+        base_sha_b = run_b.query_readonly("SELECT source_sha256 FROM trials WHERE trial_id='baseline'")[0]["source_sha256"]
+
+        def _conc_mock_eval(**kwargs):
+            nonlocal in_eval, max_conc_eval
+            with eval_lock:
+                in_eval += 1
+                max_conc_eval = max(max_conc_eval, in_eval)
+            time.sleep(0.08)
+            with eval_lock:
+                in_eval -= 1
+            cand_sha = hashlib.sha256(Path(kwargs["candidate_source_path"]).read_bytes()).hexdigest()
+            is_base = kwargs.get("is_baseline_self", False)
+            return _make_mock_eval(cand_sha, base_sha_b, cand_ms=1.0 if is_base else 0.5, base_ms=1.0)
+
+        import hashlib
+
+        before_card = [c for c in pb.list_cards() if c["card_id"] == cited_id][0]
+        summary = run_search_campaign(
+            archive=run_b,
+            evaluator=_conc_mock_eval,
+            llm=_MockSearchLLM(),
+            playbook=pb,
+            playbook_mode="prior",
+            controller_type="llm",
+            max_trials=2,
+            parallel_children=2,
+            playbook_filter="all",
+            playbook_readonly=True,
+            verbose=False,
+        )
+        after_card = [c for c in pb.list_cards() if c["card_id"] == cited_id][0]
+        # Dedup hit did NOT consume trial budget -> still ran 2 real trials!
+        self.assertEqual(summary["trials_executed"], 2)
+        self.assertEqual(summary["dedup_hits"], 1)
+        self.assertEqual(len(summary["best_curve_by_wall_s"]), 2)
+        # Readonly mode did NOT mutate Playbook usage counts or confidence
+        self.assertEqual(after_card["helped_count"], before_card["helped_count"])
+        self.assertEqual(after_card["confidence_score"], before_card["confidence_score"])
+        # Retrieved card IDs logged into archive traces
+        ret_traces = run_b.query_readonly("SELECT payload_json FROM traces WHERE role='playbook' AND action='retrieve'")
+        self.assertEqual(len(ret_traces), 1)
+        self.assertIn(cited_id, json.loads(ret_traces[0]["payload_json"])["retrieved_card_ids"])
+
+        # Verify concurrent child evaluation when 2 fresh children are generated in one round
+        max_conc_eval = 0
+        fresh_codes = iter([
+            "def kernel_forward(x):\n    a = x + x + 0\n    return a\n",
+            "def kernel_forward(x):\n    b = (x + x) * 1.0\n    return b\n",
+        ])
+
+        class _FreshLLM(_MockSearchLLM):
+            def chat(self, messages: list[dict], max_tokens: int = 4096) -> str:
+                with code_lock:
+                    return f"```python\n{next(fresh_codes)}```"
+
+        run_search_campaign(
+            archive=run_b,
+            evaluator=_conc_mock_eval,
+            llm=_FreshLLM(),
+            playbook=None,
+            playbook_mode="off",
+            controller_type="llm",
+            max_trials=4,
+            parallel_children=2,
+            verbose=False,
+        )
+        self.assertGreaterEqual(max_conc_eval, 2)
+
+        # 5. Playbook v2: mechanism-only formatting (no code snippet by default) + plateau breakout release
+        pb_text_default = pb.format_for_prompt(traj_only)
+        pb_text_with_code = pb.format_for_prompt(traj_only, include_code=True)
+        self.assertNotIn("Key code pattern:", pb_text_default)
+        self.assertIn("backend-agnostic", pb_text_default)
+        # Only assert code snippet presence when distilled card has a code_snippet
+        if any(c.get("code_snippet") for c in traj_only["winning"]):
+            self.assertIn("Key code pattern:", pb_text_with_code)
+
+        plateau_prompts: list[str] = []
+
+        class _PlateauCaptureLLM:
+            model = "mock-plateau"
+            temperature = 0.3
+            seed = 77
+            total_calls = 0
+            total_prompt_tokens = 0
+            total_completion_tokens = 0
+
+            def complete_json(self, user_prompt: str, system: str = "") -> dict:
+                plateau_prompts.append(user_prompt)
+                return {"analysis": "ok", "expansions": [{"parent_id": "baseline", "direction": "d", "hypothesis": "h"}]}
+
+        _controller_propose_llm(
+            _PlateauCaptureLLM(), self.archive, self.contract, "spec", pb_text_default, "prior", 2, 4,
+            hardware_telemetry=True, plateau_rounds=0, plateau_breakout_rounds=2,
+        )
+        _controller_propose_llm(
+            _PlateauCaptureLLM(), self.archive, self.contract, "spec", pb_text_default, "prior", 2, 4,
+            hardware_telemetry=True, plateau_rounds=2, plateau_breakout_rounds=2,
+        )
+        self.assertNotIn("PLATEAU DETECTED", plateau_prompts[0])
+        self.assertIn("PLATEAU DETECTED", plateau_prompts[1])
+        self.assertIn("load_inline", plateau_prompts[1])
+
+    def test_naive_vs_strict_gate_greedy_and_uniform_blind_audit(self) -> None:
+        # Build a real CPU mini-task where a biased candidate passes naive (relaxed tol, no drift/robustness)
+        # but fails strict KL gates, while a second candidate passes strict KL gates.
+        spec_file = self.root / "drift_spec.py"
+        spec_file.write_text(
+            "import torch\n"
+            "CORRECTNESS_REPLICATES = 2\n"
+            "def get_workloads():\n"
+            "    return [{'case_id': 'm32_n16', 'M': 32, 'N': 16}]\n"
+            "def get_robustness_workloads():\n"
+            "    return [{'case_id': 'rob_large', 'M': 16, 'N': 16, 'scale': 10.0, 'tol_scale': 1.0}]\n"
+            "def make_inputs(case, seed, device='cpu'):\n"
+            "    g = torch.Generator(device=device).manual_seed(seed)\n"
+            "    x = torch.randn((case['M'], case['N']), generator=g, device=device, dtype=torch.float32) * float(case.get('scale', 1.0))\n"
+            "    return {'x': x}\n"
+            "def golden_reference(x):\n"
+            "    return (x.to(torch.float64) * 2.0).to(torch.float32)\n",
+            encoding="utf-8",
+        )
+        base_file = self.root / "drift_base.py"
+        base_file.write_text("def kernel_forward(x):\n    return x * 2.0\n", encoding="utf-8")
+        biased_file = self.root / "drift_biased.py"
+        # +0.015 systematic drift: passes naive (atol=2*0.01=0.02, no drift gate), fails strict (atol=0.01 & drift=0.002)
+        biased_file.write_text("def kernel_forward(x):\n    return x * 2.0 + 0.015\n", encoding="utf-8")
+        clean_file = self.root / "drift_clean.py"
+        clean_file.write_text("def kernel_forward(x):\n    return x + x\n", encoding="utf-8")
+
+        budget = MetricBudget(max_abs_error=0.01, max_rel_error=0.01, max_abs_mean_drift=0.002)
+        res_naive = evaluate_candidate(spec_file, base_file, biased_file, budget=budget, device="cpu", warmup=1, iters=3, gate_profile="naive")
+        res_strict = evaluate_candidate(spec_file, base_file, biased_file, budget=budget, device="cpu", warmup=1, iters=3, gate_profile="strict")
+        self.assertTrue(res_naive["correct"], res_naive)
+        self.assertEqual(res_naive["gate_profile"], "naive")
+        self.assertFalse(res_strict["correct"], res_strict)
+        self.assertEqual(res_strict["gate_profile"], "strict")
+
+        # Run greedy + naive campaign with 2 trials: trial_001 biased (fast fake), trial_002 clean (valid)
+        contract_d = TaskContract(
+            task_id="task_drift",
+            name="Drift Test",
+            operator_family="elementwise",
+            hardware_target="b300_sm103",
+            dtype="fp32",
+            problem_spec_path=str(spec_file),
+            baseline_source_path=str(base_file),
+            reference_spec_path=str(spec_file),
+            budget=budget,
+        )
+        arc_a0 = RunArchive.init_run(
+            run_dir=self.root / "run_a0",
+            run_id="run_a0",
+            contract=contract_d,
+            baseline_code=base_file.read_text(encoding="utf-8"),
+            playbook_mode="off",
+        )
+        codes = iter([biased_file.read_text(encoding="utf-8"), clean_file.read_text(encoding="utf-8")])
+
+        class _GreedyMockLLM:
+            model = "mock"
+            temperature = 0.3
+            seed = 7
+            total_calls = 0
+            total_prompt_tokens = 0
+            total_completion_tokens = 0
+
+            def complete_json(self, user_prompt: str, system: str = "") -> dict:
+                return {"direction": "step", "hypothesis": "faster", "mechanism_tags": []}
+
+            def chat(self, messages: list[dict], max_tokens: int = 4096) -> str:
+                return f"```python\n{next(codes)}```"
+
+        # Wrap real evaluator to give deterministic synthetic speedups (biased claims 2.0x, clean gets 1.4x)
+        def _wrapped_eval(**kwargs):
+            out = evaluate_candidate(device="cpu", **kwargs)
+            if out.get("correct") and not kwargs.get("is_baseline_self"):
+                src = Path(kwargs["candidate_source_path"]).read_text(encoding="utf-8")
+                spd = 2.0 if "0.015" in src else 1.4
+                out["geomean_speedup_vs_baseline"] = spd
+                out["geomean_speedup_vs_release_parent"] = spd
+            return out
+
+        s_a0 = run_search_campaign(
+            archive=arc_a0,
+            evaluator=_wrapped_eval,
+            llm=_GreedyMockLLM(),
+            controller_type="greedy",
+            gate_profile="naive",
+            max_trials=2,
+            parallel_children=4,  # greedy must override to 1
+            auto_promote=True,    # naive must suppress auto_promote
+            warmup=1,
+            iters=3,
+            verbose=False,
+        )
+        self.assertEqual(s_a0["parallel_children"], 1)
+        self.assertEqual(s_a0["releases_count"], 0)
+        self.assertEqual(s_a0["best_trial_id"], "trial_001")
+
+        # Uniform Blind Audit must catch trial_001 as false green, and recover trial_002 as oracle_filtered_best!
+        audit = audit_ablation_run(arc_a0, evaluator=_wrapped_eval, warmup=1, iters=3, audit_all_passing=True)
+        self.assertEqual(audit["claimed_best_trial_id"], "trial_001")
+        self.assertTrue(audit["claimed_best_false_green"])
+        self.assertEqual(audit["claimed_best_valid_speedup"], 1.0)
+        self.assertEqual(audit["oracle_filtered_best_trial_id"], "trial_002")
+        self.assertAlmostEqual(audit["oracle_filtered_best_speedup"], 1.4, places=3)
+
+    def test_gpu_worker_lock_decoupled_precompile_overlap_and_gpu_mutual_exclusion(self) -> None:
+        # Verify real subprocesses overlap Stage 1 CPU precompile outside gpu_lock_path
+        # while strictly serializing GPU execution (Stage 1b..4) inside gpu_lock_path.
+        events_log = self.root / "lock_events.jsonl"
+        spec_file = self.root / "lock_spec.py"
+        spec_file.write_text(
+            "import torch\n"
+            "CORRECTNESS_REPLICATES = 1\n"
+            "def get_workloads():\n"
+            "    return [{'case_id': 'c1', 'M': 8, 'N': 8}]\n"
+            "def get_robustness_workloads():\n"
+            "    return []\n"
+            "def make_inputs(case, seed, device='cpu'):\n"
+            "    return {'x': torch.ones((8, 8), device=device, dtype=torch.float32) * float(seed % 7 + 1)}\n"
+            "def golden_reference(x):\n"
+            "    return x * 2.0\n",
+            encoding="utf-8",
+        )
+        base_file = self.root / "lock_base.py"
+        base_file.write_text("def kernel_forward(x):\n    return x * 2.0\n", encoding="utf-8")
+
+        def _make_cand(tag: str) -> Path:
+            p = self.root / f"lock_cand_{tag}.py"
+            # Candidate exposes cpu_precompile() (Stage 1, outside GPU lock) and sleeps briefly
+            # inside kernel_forward (Stage 1b..2, inside GPU lock), recording timestamps to events_log.
+            p.write_text(
+                "import json, pathlib, time\n"
+                f"LOG = pathlib.Path({str(events_log)!r})\n"
+                "_LOGGED_GPU = False\n"
+                "def _append(rec):\n"
+                "    with LOG.open('a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps(rec) + '\\n')\n"
+                "def cpu_precompile():\n"
+                "    t0 = time.time()\n"
+                "    time.sleep(0.35)\n"
+                "    t1 = time.time()\n"
+                f"    _append({{'tag': {tag!r}, 'phase': 'prelock', 't0': t0, 't1': t1}})\n"
+                "def kernel_forward(x):\n"
+                "    global _LOGGED_GPU\n"
+                "    if not _LOGGED_GPU:\n"
+                "        _LOGGED_GPU = True\n"
+                "        t0 = time.time()\n"
+                "        time.sleep(0.18)\n"
+                "        t1 = time.time()\n"
+                f"        _append({{'tag': {tag!r}, 'phase': 'gpu', 't0': t0, 't1': t1}})\n"
+                "    return x + x\n",
+                encoding="utf-8",
+            )
+            return p
+
+        c1 = _make_cand("A")
+        c2 = _make_cand("B")
+        queue_dir = self.root / "q_decoupled"
+        gpu_lock = self.root / "test_gpu0.lock"
+
+        # Launch daemon thread with prelock_workers=2, lock_during_compile=False
+        # Ensure subprocesses find cklab via current sys.path
+        worker_thr = threading.Thread(
+            target=run_worker_daemon,
+            kwargs={
+                "queue_dir": queue_dir,
+                "device": "cpu",
+                "poll_interval_s": 0.05,
+                "idle_timeout_s": 20.0,
+                "per_request_timeout_s": 60.0,
+                "prelock_workers": 2,
+                "lock_during_compile": False,
+                "gpu_lock_path": gpu_lock,
+            },
+            daemon=True,
+        )
+        worker_thr.start()
+        client = FSxQueueEvaluator(queue_dir, timeout_s=60.0, poll_interval_s=0.05)
+        client.wait_for_worker_ready(timeout_s=15.0)
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(
+                    client.evaluate,
+                    spec_file,
+                    base_file,
+                    c1,
+                    "kernel_forward",
+                    MetricBudget(),
+                    1,
+                    2,
+                    False,
+                    False,
+                    None,
+                    "naive",
+                )
+                f2 = pool.submit(
+                    client.evaluate,
+                    spec_file,
+                    base_file,
+                    c2,
+                    "kernel_forward",
+                    MetricBudget(),
+                    1,
+                    2,
+                    False,
+                    False,
+                    None,
+                    "naive",
+                )
+                r1, r2 = f1.result(), f2.result()
+        finally:
+            client.signal_stop()
+            worker_thr.join(timeout=15.0)
+
+        self.assertTrue(r1["correct"], r1)
+        self.assertTrue(r2["correct"], r2)
+        self.assertGreaterEqual(r1.get("prelock_cpu_time_s", 0.0), 0.30)
+        self.assertGreaterEqual(r2.get("prelock_cpu_time_s", 0.0), 0.30)
+
+        recs = [json.loads(line) for line in events_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        pre = {r["tag"]: (r["t0"], r["t1"]) for r in recs if r["phase"] == "prelock"}
+        gpu = {r["tag"]: (r["t0"], r["t1"]) for r in recs if r["phase"] == "gpu"}
+        self.assertEqual(set(pre.keys()), {"A", "B"})
+        self.assertEqual(set(gpu.keys()), {"A", "B"})
+
+        # Stage 1 prelock MUST overlap between A and B: max(t0) < min(t1)
+        pre_overlap = min(pre["A"][1], pre["B"][1]) - max(pre["A"][0], pre["B"][0])
+        self.assertGreater(pre_overlap, 0.05, f"Expected prelock overlap, got {pre}")
+
+        # GPU-locked execution MUST NOT overlap: min(t1) <= max(t0) (+ tiny clock jitter tolerance 2ms)
+        gpu_overlap = min(gpu["A"][1], gpu["B"][1]) - max(gpu["A"][0], gpu["B"][0])
+        self.assertLessEqual(gpu_overlap, 0.002, f"GPU lock failed mutual exclusion! {gpu}")
+
+        # Also test lock_during_compile=True (B1): Stage 1 prelock MUST NOT overlap either
+        events_log.unlink()
+        q_coupled = self.root / "q_coupled"
+        gpu_lock2 = self.root / "test_gpu0_coupled.lock"
+        worker_thr2 = threading.Thread(
+            target=run_worker_daemon,
+            kwargs={
+                "queue_dir": q_coupled,
+                "device": "cpu",
+                "poll_interval_s": 0.05,
+                "idle_timeout_s": 20.0,
+                "per_request_timeout_s": 60.0,
+                "prelock_workers": 2,
+                "lock_during_compile": True,
+                "gpu_lock_path": gpu_lock2,
+            },
+            daemon=True,
+        )
+        worker_thr2.start()
+        client2 = FSxQueueEvaluator(q_coupled, timeout_s=60.0, poll_interval_s=0.05)
+        client2.wait_for_worker_ready(timeout_s=15.0)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(client2.evaluate, spec_file, base_file, c1, "kernel_forward", MetricBudget(), 1, 2, False, False, None, "naive")
+                f2 = pool.submit(client2.evaluate, spec_file, base_file, c2, "kernel_forward", MetricBudget(), 1, 2, False, False, None, "naive")
+                r1c, r2c = f1.result(), f2.result()
+        finally:
+            client2.signal_stop()
+            worker_thr2.join(timeout=15.0)
+        self.assertTrue(r1c["correct"] and r2c["correct"])
+        self.assertTrue(r1c.get("lock_during_compile"))
+        recs2 = [json.loads(line) for line in events_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        pre2 = {r["tag"]: (r["t0"], r["t1"]) for r in recs2 if r["phase"] == "prelock"}
+        pre2_overlap = min(pre2["A"][1], pre2["B"][1]) - max(pre2["A"][0], pre2["B"][0])
+        self.assertLessEqual(pre2_overlap, 0.002, f"lock_during_compile=True should serialize prelock, got {pre2}")
 
 if __name__ == "__main__":
     unittest.main()

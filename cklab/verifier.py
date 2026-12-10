@@ -206,6 +206,43 @@ def _compare_outputs(
                 "signed_mean_drift": float("inf"),
                 "reason": f"dtype_mismatch:{c.dtype}vs{r.dtype}",
             }
+        if c.numel() == 0:
+            if g.numel() != 0 or r.numel() != 0:
+                return {
+                    "shape_dtype_ok": False,
+                    "finite_ok": False,
+                    "within_tol": False,
+                    "max_tol_excess": float("inf"),
+                    "max_abs_error": float("inf"),
+                    "max_rel_error": float("inf"),
+                    "rms_error": float("inf"),
+                    "signed_mean_drift": float("inf"),
+                    "reason": "empty_tensor_mismatch",
+                }
+            rms_vals.append(0.0)
+            drifts.append(0.0)
+            continue
+        if not c.is_floating_point() and not c.is_complex():
+            if not bool(torch.equal(c, g)) or not bool(torch.equal(c, r)):
+                diff_i = (c.to(torch.int64) - g.to(torch.int64)).abs()
+                ma_i = float(diff_i.max().item()) if diff_i.numel() > 0 else 0.0
+                within_tol = False
+                max_abs = max(max_abs, ma_i)
+                max_excess = max(max_excess, ma_i)
+                return {
+                    "shape_dtype_ok": True,
+                    "finite_ok": True,
+                    "within_tol": False,
+                    "max_tol_excess": max_excess,
+                    "max_abs_error": max_abs,
+                    "max_rel_error": max_rel,
+                    "rms_error": ma_i,
+                    "signed_mean_drift": 0.0,
+                    "reason": f"exact_integer_or_bool_mismatch:max_diff={ma_i}",
+                }
+            rms_vals.append(0.0)
+            drifts.append(0.0)
+            continue
         if not bool(torch.isfinite(c).all().item()):
             return {
                 "shape_dtype_ok": True,
@@ -374,15 +411,18 @@ def _measure_interleaved_timing(
     warmup: int = 8,
     iters: int = 24,
     input_pool: list[Any] | None = None,
+    flush_l2: bool = True,
+    interleaved: bool = True,
 ) -> dict[str, Any]:
-    """Alternating paired A/B timing with L2 cache flush, rotating inputs/outputs, and SM clock tracking."""
+    """Paired A/B timing with optional L2 cache flush, alternating order, rotating inputs/outputs, and SM clock tracking."""
     import torch
 
     use_cuda = device.startswith("cuda") and torch.cuda.is_available()
-    l2_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.int32, device=device) if use_cuda else None
+    l2_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.int32, device=device) if (use_cuda and flush_l2) else None
     pool = input_pool if (input_pool and len(input_pool) > 0) else [inputs]
-    # Retain rotating output slots across calls so outputs do not reuse one hot L2 buffer
-    out_ring_size = 4
+    # Retain rotating output slots only for small footprints (<128 MB) to avoid OOM on large kernels
+    in_footprint = tensor_bytes(pool[0]) if pool else 0
+    out_ring_size = 4 if (flush_l2 and 0 < in_footprint < 128 * 1024 * 1024) else 1
     base_out_ring: list[Any] = [None] * out_ring_size
     cand_out_ring: list[Any] = [None] * out_ring_size
 
@@ -397,31 +437,57 @@ def _measure_interleaved_timing(
     base_samples: list[float] = []
     cand_samples: list[float] = []
 
-    for i in range(iters):
-        iter_inp = pool[i % len(pool)]
-        ring_idx = i % out_ring_size
-        order = ("base", "cand") if (i % 2 == 0) else ("cand", "base")
-        for arm in order:
-            fn = baseline_fn if arm == "base" else cand_fn
-            _flush_l2(l2_buf)
-            if use_cuda:
-                ev_start = torch.cuda.Event(enable_timing=True)
-                ev_end = torch.cuda.Event(enable_timing=True)
-                ev_start.record()
-                out = _call_entry(fn, iter_inp)
-                ev_end.record()
-                torch.cuda.synchronize()
-                dt_ms = float(ev_start.elapsed_time(ev_end))
-            else:
-                t0 = time.perf_counter()
-                out = _call_entry(fn, iter_inp)
-                dt_ms = (time.perf_counter() - t0) * 1e3
-            if arm == "base":
-                base_out_ring[ring_idx] = out
-                base_samples.append(dt_ms)
-            else:
-                cand_out_ring[ring_idx] = out
-                cand_samples.append(dt_ms)
+    if interleaved:
+        for i in range(iters):
+            iter_inp = pool[i % len(pool)]
+            ring_idx = i % out_ring_size
+            order = ("base", "cand") if (i % 2 == 0) else ("cand", "base")
+            for arm in order:
+                fn = baseline_fn if arm == "base" else cand_fn
+                _flush_l2(l2_buf)
+                if use_cuda:
+                    ev_start = torch.cuda.Event(enable_timing=True)
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    ev_start.record()
+                    out = _call_entry(fn, iter_inp)
+                    ev_end.record()
+                    torch.cuda.synchronize()
+                    dt_ms = float(ev_start.elapsed_time(ev_end))
+                else:
+                    t0 = time.perf_counter()
+                    out = _call_entry(fn, iter_inp)
+                    dt_ms = (time.perf_counter() - t0) * 1e3
+                if arm == "base":
+                    if out_ring_size > 1:
+                        base_out_ring[ring_idx] = out
+                    else:
+                        del out
+                    base_samples.append(dt_ms)
+                else:
+                    if out_ring_size > 1:
+                        cand_out_ring[ring_idx] = out
+                    else:
+                        del out
+                    cand_samples.append(dt_ms)
+    else:
+        # Naive non-interleaved sequential timing (A0 ablation only; no L2 flush, single input)
+        for arm, fn, dst in (("base", baseline_fn, base_samples), ("cand", cand_fn, cand_samples)):
+            for i in range(iters):
+                iter_inp = pool[0]
+                if use_cuda:
+                    ev_start = torch.cuda.Event(enable_timing=True)
+                    ev_end = torch.cuda.Event(enable_timing=True)
+                    ev_start.record()
+                    out = _call_entry(fn, iter_inp)
+                    ev_end.record()
+                    torch.cuda.synchronize()
+                    dt_ms = float(ev_start.elapsed_time(ev_end))
+                else:
+                    t0 = time.perf_counter()
+                    out = _call_entry(fn, iter_inp)
+                    dt_ms = (time.perf_counter() - t0) * 1e3
+                del out
+                dst.append(dt_ms)
 
     base_out_ring.clear()
     cand_out_ring.clear()
@@ -443,62 +509,6 @@ def _measure_interleaved_timing(
         "sm_clock_drop_pct": clock_drop_pct,
         "rotated_slots": len(pool),
     }
-def _measure_interleaved_timing(
-    baseline_fn: Callable[..., Any],
-    cand_fn: Callable[..., Any],
-    inputs: Any,
-    device: str,
-    warmup: int = 8,
-    iters: int = 24,
-) -> dict[str, Any]:
-    """Alternating paired A/B timing with L2 cache flush to cancel thermal/clock drift."""
-    import torch
-
-    use_cuda = device.startswith("cuda") and torch.cuda.is_available()
-    l2_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.int32, device=device) if use_cuda else None
-
-    # Warmup outside timed loop
-    for _ in range(warmup):
-        _call_entry(baseline_fn, inputs)
-        _call_entry(cand_fn, inputs)
-    _sync_device(device)
-
-    base_samples: list[float] = []
-    cand_samples: list[float] = []
-
-    for i in range(iters):
-        order = ("base", "cand") if (i % 2 == 0) else ("cand", "base")
-        for arm in order:
-            fn = baseline_fn if arm == "base" else cand_fn
-            _flush_l2(l2_buf)
-            if use_cuda:
-                ev_start = torch.cuda.Event(enable_timing=True)
-                ev_end = torch.cuda.Event(enable_timing=True)
-                ev_start.record()
-                _call_entry(fn, inputs)
-                ev_end.record()
-                torch.cuda.synchronize()
-                dt_ms = float(ev_start.elapsed_time(ev_end))
-            else:
-                t0 = time.perf_counter()
-                _call_entry(fn, inputs)
-                dt_ms = (time.perf_counter() - t0) * 1e3
-            if arm == "base":
-                base_samples.append(dt_ms)
-            else:
-                cand_samples.append(dt_ms)
-
-    base_med = statistics.median(base_samples)
-    cand_med = statistics.median(cand_samples)
-    return {
-        "baseline_ms": base_med,
-        "candidate_ms": cand_med,
-        "speedup": (base_med / cand_med) if cand_med > 0 else 0.0,
-        "baseline_samples_ms": base_samples,
-        "candidate_samples_ms": cand_samples,
-    }
-
-
 def _measure_incremental_peak_mb(fn: Callable[..., Any], inputs: Any, device: str) -> float:
     import torch
 
@@ -528,12 +538,94 @@ def evaluate_candidate(
     is_baseline_self: bool = False,
     release_parent_source_path: Path | None = None,
     source_parent_source_path: Path | None = None,
+    gate_profile: str = "strict",
+    gpu_lock_path: Path | None = None,
+    lock_during_compile: bool = True,
 ) -> dict[str, Any]:
-    """Run full external evaluation of candidate against task_spec and baseline."""
-    import torch
+    """Run full external evaluation of candidate against task_spec and baseline.
 
+    gate_profile:
+      - "strict": full Kernel Lab verification (FP64 magnitude + signed drift dual-gate,
+        3-seed replicates, runtime anti-cheat, L2-flushed alternating timing, incremental peak
+        VRAM, robustness/boundary probes).
+      - "naive": loose ablation-only gate for A0 (single-replicate relaxed allclose against
+        baseline/golden, no directional drift gate, no robustness gate, non-interleaved timing
+        without L2 flush, no memory tracking).
+
+    gpu_lock_path / lock_during_compile:
+      When `gpu_lock_path` is provided and `lock_during_compile=False`, Stage 1 (AST anti-cheat
+      + Python module loading) runs completely outside the exclusive GPU flock so multiple
+      candidates can prepare concurrently on CPU while only GPU compilation/execution acquires
+      the exclusive GPU lock (preventing CUDA contention during timing).
+    """
+    import torch
+    import fcntl
+    from contextlib import nullcontext
+
+    if gate_profile not in ("strict", "naive"):
+        raise ValueError(f"Unsupported gate_profile: {gate_profile!r}")
+    is_naive = gate_profile == "naive"
     budget = budget or MetricBudget()
     t_total_start = time.perf_counter()
+
+    def _acquire_gpu_lock():
+        if gpu_lock_path is None:
+            return nullcontext()
+        class _FlockCtx:
+            def __enter__(self_inner):
+                self_inner._fh = Path(gpu_lock_path).open("a+")
+                fcntl.flock(self_inner._fh.fileno(), fcntl.LOCK_EX)
+                return self_inner._fh
+            def __exit__(self_inner, exc_type, exc, tb):
+                try:
+                    fcntl.flock(self_inner._fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self_inner._fh.close()
+        return _FlockCtx()
+
+    outer_lock = _acquire_gpu_lock() if lock_during_compile else nullcontext()
+    inner_lock = nullcontext() if lock_during_compile else _acquire_gpu_lock()
+
+    with outer_lock:
+        return _evaluate_candidate_impl(
+            task_spec_path=task_spec_path,
+            baseline_source_path=baseline_source_path,
+            candidate_source_path=candidate_source_path,
+            public_entry_symbol=public_entry_symbol,
+            budget=budget,
+            device=device,
+            warmup=warmup,
+            iters=iters,
+            run_robustness=run_robustness,
+            is_baseline_self=is_baseline_self,
+            release_parent_source_path=release_parent_source_path,
+            source_parent_source_path=source_parent_source_path,
+            is_naive=is_naive,
+            inner_lock=inner_lock,
+            t_total_start=t_total_start,
+        )
+
+
+def _evaluate_candidate_impl(
+    *,
+    task_spec_path: Path,
+    baseline_source_path: Path,
+    candidate_source_path: Path,
+    public_entry_symbol: str,
+    budget: MetricBudget,
+    device: str,
+    warmup: int,
+    iters: int,
+    run_robustness: bool,
+    is_baseline_self: bool,
+    release_parent_source_path: Path | None,
+    source_parent_source_path: Path | None,
+    is_naive: bool,
+    inner_lock: Any,
+    t_total_start: float,
+) -> dict[str, Any]:
+    import torch
+
     cand_code = Path(candidate_source_path).read_text(encoding="utf-8")
     base_code = Path(baseline_source_path).read_text(encoding="utf-8")
     cand_sha = sha256_text(cand_code)
@@ -543,10 +635,19 @@ def evaluate_candidate(
     if device.startswith("cuda") and torch.cuda.is_available():
         gpu_name = torch.cuda.get_device_name(0)
 
-    # Stage 1: Static anti-cheat & syntax check (before touching GPU)
-    t_compile_start = time.perf_counter()
-    anti = static_anti_cheat_check(cand_code)
+    # Stage 1 (CPU-only, lock-free when lock_during_compile=False):
+    # Static anti-cheat, syntax check, and isolated Python module import.
+    t_prelock_start = time.perf_counter()
+    if is_naive:
+        try:
+            ast.parse(cand_code)
+            anti = {"passed": True, "violations": [], "code_sha256": cand_sha}
+        except SyntaxError as exc:
+            anti = {"passed": False, "violations": [f"syntax_error:{exc}"], "code_sha256": cand_sha}
+    else:
+        anti = static_anti_cheat_check(cand_code)
     if not anti["passed"]:
+        prelock_s = time.perf_counter() - t_prelock_start
         return {
             "status": "anti_cheat_failed",
             "correct": False,
@@ -559,7 +660,8 @@ def evaluate_candidate(
             "candidate_sha256": cand_sha,
             "baseline_sha256": base_sha,
             "gpu_name": gpu_name,
-            "compile_time_s": time.perf_counter() - t_compile_start,
+            "prelock_cpu_time_s": prelock_s,
+            "compile_time_s": prelock_s,
             "gpu_lock_time_s": 0.0,
             "wall_time_s": time.perf_counter() - t_total_start,
             "workloads": [],
@@ -576,6 +678,7 @@ def evaluate_candidate(
         get_workloads = getattr(spec_mod, "get_workloads")
         make_inputs = getattr(spec_mod, "make_inputs")
     except Exception as exc:
+        prelock_s = time.perf_counter() - t_prelock_start
         return {
             "status": "import_error",
             "correct": False,
@@ -589,7 +692,8 @@ def evaluate_candidate(
             "candidate_sha256": cand_sha,
             "baseline_sha256": base_sha,
             "gpu_name": gpu_name,
-            "compile_time_s": time.perf_counter() - t_compile_start,
+            "prelock_cpu_time_s": prelock_s,
+            "compile_time_s": prelock_s,
             "gpu_lock_time_s": 0.0,
             "wall_time_s": time.perf_counter() - t_total_start,
             "workloads": [],
@@ -601,340 +705,421 @@ def evaluate_candidate(
         raise RuntimeError("Isolated module loader collision detected between baseline and candidate.")
 
     workloads_spec = list(get_workloads())
-
-    # Stage 1b: Pre-compile / JIT trigger on first workload (counted as compile_time_s)
-    try:
-        first_case = workloads_spec[0]
-        first_inp = make_inputs(first_case, seed=1001, device=device)
-        _ = _call_entry(base_fn, _clone_inputs(first_inp))
-        _ = _call_entry(cand_fn, _clone_inputs(first_inp))
-        _sync_device(device)
-    except Exception as exc:
-        return {
-            "status": "compile_or_runtime_error",
-            "correct": False,
-            "anti_cheat_pass": True,
-            "anti_cheat_details": anti,
-            "robust_verdict": "UNCHECKED",
-            "numerical_gate_verdict": "FAIL",
-            "failure_category": "compile_or_launch",
-            "failure_summary": f"{type(exc).__name__}: {exc}",
-            "traceback": traceback.format_exc()[-2500:],
-            "candidate_sha256": cand_sha,
-            "baseline_sha256": base_sha,
-            "gpu_name": gpu_name,
-            "compile_time_s": time.perf_counter() - t_compile_start,
-            "gpu_lock_time_s": 0.0,
-            "wall_time_s": time.perf_counter() - t_total_start,
-            "workloads": [],
-            "timestamp": utc_now(),
-        }
-    compile_time_s = time.perf_counter() - t_compile_start
-
-    # Stage 2: GPU-timed & correctness evaluation
-    t_gpu_start = time.perf_counter()
-    runtime_cheat_violations: list[str] = []
-    workload_results: list[dict[str, Any]] = []
-    all_correct = True
-    max_abs_err_all = 0.0
-    max_rel_err_all = 0.0
-    max_drift_all = 0.0
-    failure_summary = None
-    failure_category = None
-
-    # Runtime anti-cheat: verify distinct outputs on distinct seeds (blocks memoized output cache)
-    try:
-        inp_a = make_inputs(workloads_spec[0], seed=202601, device=device)
-        inp_b = make_inputs(workloads_spec[0], seed=202602, device=device)
-        inp_a_snap = _clone_inputs(inp_a)
-        out_a = _call_entry(cand_fn, inp_a)
-        out_b = _call_entry(cand_fn, inp_b)
-        _sync_device(device)
-        if not _inputs_unchanged(inp_a_snap, inp_a):
-            runtime_cheat_violations.append("mutated_inputs_in_place")
-        ta = _flatten_tensors(out_a)
-        tb = _flatten_tensors(out_b)
-        if ta and tb and all(torch.equal(x, y) for x, y in zip(ta, tb)):
-            runtime_cheat_violations.append("constant_or_cached_output_across_distinct_inputs")
-    except Exception as exc:
-        runtime_cheat_violations.append(f"anti_cheat_probe_crash:{type(exc).__name__}:{exc}")
-
-    if runtime_cheat_violations:
-        return {
-            "status": "anti_cheat_failed",
-            "correct": False,
-            "anti_cheat_pass": False,
-            "anti_cheat_details": {"static": anti, "runtime_violations": runtime_cheat_violations},
-            "robust_verdict": "UNCHECKED",
-            "numerical_gate_verdict": "FAIL",
-            "failure_category": "anti_cheat_runtime",
-            "failure_summary": "; ".join(runtime_cheat_violations),
-            "candidate_sha256": cand_sha,
-            "baseline_sha256": base_sha,
-            "gpu_name": gpu_name,
-            "compile_time_s": compile_time_s,
-            "gpu_lock_time_s": time.perf_counter() - t_gpu_start,
-            "wall_time_s": time.perf_counter() - t_total_start,
-            "workloads": [],
-            "timestamp": utc_now(),
-        }
-
-    # Check optional release_parent / source_parent for direct comparison
-    rel_parent_fn = None
-    if release_parent_source_path and Path(release_parent_source_path).resolve() != Path(baseline_source_path).resolve():
+    # Optional CPU-only Triton/CuTe pre-compile hook (never launches CUDA kernels while
+    # another candidate holds the GPU lock). Spec or candidate may expose `cpu_precompile()`.
+    precompile_hook = getattr(cand_mod, "cpu_precompile", None)
+    if callable(precompile_hook):
         try:
-            rel_mod = load_module_isolated(Path(release_parent_source_path), "relparent")
-            rel_parent_fn = getattr(rel_mod, public_entry_symbol)
-        except Exception:
-            rel_parent_fn = None
+            precompile_hook()
+        except Exception as exc:
+            prelock_s = time.perf_counter() - t_prelock_start
+            return {
+                "status": "compile_or_runtime_error",
+                "correct": False,
+                "anti_cheat_pass": True,
+                "anti_cheat_details": anti,
+                "robust_verdict": "UNCHECKED",
+                "numerical_gate_verdict": "FAIL",
+                "failure_category": "compile_or_launch",
+                "failure_summary": f"cpu_precompile failed: {type(exc).__name__}: {exc}",
+                "traceback": traceback.format_exc()[-2500:],
+                "candidate_sha256": cand_sha,
+                "baseline_sha256": base_sha,
+                "gpu_name": gpu_name,
+                "prelock_cpu_time_s": prelock_s,
+                "compile_time_s": prelock_s,
+                "gpu_lock_time_s": 0.0,
+                "wall_time_s": time.perf_counter() - t_total_start,
+                "workloads": [],
+                "timestamp": utc_now(),
+            }
+    prelock_cpu_time_s = time.perf_counter() - t_prelock_start
 
-    for idx, case in enumerate(workloads_spec):
-        case_id = str(case["case_id"])
+    # Stage 1b + Stage 2..4 run inside the exclusive GPU lock so concurrent pre-lock CPU
+    # slots never contend with active CUDA timing runs on the same GPU.
+    with inner_lock:
+        t_gpu_lock_enter = time.perf_counter()
+
+        # Stage 1b: JIT warmup on first workload (counted in compile_time_s)
+        t_jit_start = time.perf_counter()
         try:
-            # Multi-replicate correctness & directional drift across 3 independent seeds
-            rep_max_abs = 0.0
-            rep_max_rel = 0.0
-            rep_within_tol = True
-            rep_drifts: list[float] = []
-            rep_ok = True
-            rep_reason = "ok"
-            for rep in range(3):
-                inp = make_inputs(case, seed=3000 + idx * 31 + rep, device=device)
-                with torch.no_grad():
-                    g_out = _call_entry(golden_fn, _clone_inputs(inp))
-                    r_out = _call_entry(base_fn, _clone_inputs(inp))
-                    c_out = _call_entry(cand_fn, _clone_inputs(inp))
-                _sync_device(device)
-                cmp = _compare_outputs(
-                    c_out,
-                    g_out,
-                    r_out,
-                    atol=budget.max_abs_error,
-                    rtol=budget.max_rel_error,
-                )
-                if not cmp["shape_dtype_ok"] or not cmp["finite_ok"]:
-                    rep_ok = False
-                    rep_reason = cmp["reason"]
-                    rep_max_abs = float("inf")
-                    rep_max_rel = float("inf")
-                    rep_within_tol = False
-                    break
-                if not cmp["within_tol"]:
-                    rep_within_tol = False
-                    rep_reason = f"tol_excess={cmp['max_tol_excess']:.3e}"
-                rep_max_abs = max(rep_max_abs, cmp["max_abs_error"])
-                rep_max_rel = max(rep_max_rel, cmp["max_rel_error"])
-                rep_drifts.append(cmp["signed_mean_drift"])
+            first_case = workloads_spec[0]
+            first_inp = make_inputs(first_case, seed=1001, device=device)
+            _ = _call_entry(base_fn, _clone_inputs(first_inp))
+            _ = _call_entry(cand_fn, _clone_inputs(first_inp))
+            _sync_device(device)
+        except Exception as exc:
+            jit_s = time.perf_counter() - t_jit_start
+            return {
+                "status": "compile_or_runtime_error",
+                "correct": False,
+                "anti_cheat_pass": True,
+                "anti_cheat_details": anti,
+                "robust_verdict": "UNCHECKED",
+                "numerical_gate_verdict": "FAIL",
+                "failure_category": "compile_or_launch",
+                "failure_summary": f"{type(exc).__name__}: {exc}",
+                "traceback": traceback.format_exc()[-2500:],
+                "candidate_sha256": cand_sha,
+                "baseline_sha256": base_sha,
+                "gpu_name": gpu_name,
+                "prelock_cpu_time_s": prelock_cpu_time_s,
+                "compile_time_s": prelock_cpu_time_s + jit_s,
+                "gpu_lock_time_s": time.perf_counter() - t_gpu_lock_enter,
+                "wall_time_s": time.perf_counter() - t_total_start,
+                "workloads": [],
+                "timestamp": utc_now(),
+            }
+        jit_time_s = time.perf_counter() - t_jit_start
+        compile_time_s = prelock_cpu_time_s + jit_time_s
 
-            mean_drift = statistics.mean(rep_drifts) if rep_drifts else float("inf")
-            tol_ok = rep_ok and rep_within_tol
-            drift_ok = rep_ok and (abs(mean_drift) <= budget.max_abs_mean_drift)
-            case_correct = bool(tol_ok and drift_ok)
-            if not case_correct:
-                all_correct = False
-                if failure_summary is None:
-                    failure_category = "numerical_accuracy" if rep_ok else "runtime_or_shape"
-                    failure_summary = (
-                        f"case={case_id} reason={rep_reason} max_abs={rep_max_abs:.3e} "
-                        f"max_rel={rep_max_rel:.3e} mean_drift={mean_drift:.3e}"
-                    )
+        # Stage 2: GPU-timed & correctness evaluation
+        runtime_cheat_violations: list[str] = []
+        workload_results: list[dict[str, Any]] = []
+        all_correct = True
+        max_abs_err_all = 0.0
+        max_rel_err_all = 0.0
+        max_drift_all = 0.0
+        failure_summary = None
+        failure_category = None
 
-            # Determinism check if contracted
-            det_ok = True
-            if case_correct and budget.require_determinism:
-                inp_d = make_inputs(case, seed=4000 + idx, device=device)
-                o1 = _call_entry(cand_fn, _clone_inputs(inp_d))
-                o2 = _call_entry(cand_fn, _clone_inputs(inp_d))
+        # Runtime anti-cheat (skipped in naive profile)
+        if not is_naive:
+            try:
+                inp_a = make_inputs(workloads_spec[0], seed=202601, device=device)
+                inp_b = make_inputs(workloads_spec[0], seed=202602, device=device)
+                inp_a_snap = _clone_inputs(inp_a)
+                out_a = _call_entry(cand_fn, inp_a)
+                out_b = _call_entry(cand_fn, inp_b)
                 _sync_device(device)
-                det_ok = all(torch.equal(a, b) for a, b in zip(_flatten_tensors(o1), _flatten_tensors(o2)))
-                if not det_ok:
-                    case_correct = False
+                if not _inputs_unchanged(inp_a_snap, inp_a):
+                    runtime_cheat_violations.append("mutated_inputs_in_place")
+                ta = _flatten_tensors(out_a)
+                tb = _flatten_tensors(out_b)
+                if ta and tb and all(torch.equal(x, y) for x, y in zip(ta, tb)):
+                    runtime_cheat_violations.append("constant_or_cached_output_across_distinct_inputs")
+            except Exception as exc:
+                runtime_cheat_violations.append(f"anti_cheat_probe_crash:{type(exc).__name__}:{exc}")
+
+        if runtime_cheat_violations:
+            return {
+                "status": "anti_cheat_failed",
+                "correct": False,
+                "anti_cheat_pass": False,
+                "anti_cheat_details": {"static": anti, "runtime_violations": runtime_cheat_violations},
+                "robust_verdict": "UNCHECKED",
+                "numerical_gate_verdict": "FAIL",
+                "failure_category": "anti_cheat_runtime",
+                "failure_summary": "; ".join(runtime_cheat_violations),
+                "candidate_sha256": cand_sha,
+                "baseline_sha256": base_sha,
+                "gpu_name": gpu_name,
+                "prelock_cpu_time_s": prelock_cpu_time_s,
+                "compile_time_s": compile_time_s,
+                "gpu_lock_time_s": time.perf_counter() - t_gpu_lock_enter,
+                "wall_time_s": time.perf_counter() - t_total_start,
+                "workloads": [],
+                "timestamp": utc_now(),
+            }
+
+        # Check optional release_parent / source_parent for direct comparison (strict only)
+        rel_parent_fn = None
+        if (not is_naive) and release_parent_source_path and Path(release_parent_source_path).resolve() != Path(baseline_source_path).resolve():
+            try:
+                rel_mod = load_module_isolated(Path(release_parent_source_path), "relparent")
+                rel_parent_fn = getattr(rel_mod, public_entry_symbol)
+            except Exception:
+                rel_parent_fn = None
+
+        for idx, case in enumerate(workloads_spec):
+            case_id = str(case["case_id"])
+            try:
+                num_reps = 1 if is_naive else int(getattr(spec_mod, "CORRECTNESS_REPLICATES", 3))
+                custom_cmp = getattr(spec_mod, "compare_outputs", None)
+                needs_grad = bool(getattr(spec_mod, "NEEDS_GRAD", False))
+                custom_eval_case = getattr(spec_mod, "eval_case_outputs", None)
+                atol_eff = budget.max_abs_error * (2.0 if is_naive else 1.0)
+                rtol_eff = budget.max_rel_error * (2.0 if is_naive else 1.0)
+                rep_max_abs = 0.0
+                rep_max_rel = 0.0
+                rep_within_tol = True
+                rep_drifts: list[float] = []
+                rep_ok = True
+                rep_reason = "ok"
+                for rep in range(num_reps):
+                    inp = make_inputs(case, seed=3000 + idx * 31 + rep, device=device)
+                    if callable(custom_eval_case):
+                        g_out, r_out, c_out = custom_eval_case(golden_fn, base_fn, cand_fn, inp, case)
+                    elif needs_grad:
+                        g_out = _call_entry(golden_fn, _clone_inputs(inp))
+                        r_out = _call_entry(base_fn, _clone_inputs(inp))
+                        c_out = _call_entry(cand_fn, _clone_inputs(inp))
+                    else:
+                        with torch.no_grad():
+                            g_out = _call_entry(golden_fn, _clone_inputs(inp))
+                            r_out = _call_entry(base_fn, _clone_inputs(inp))
+                            c_out = _call_entry(cand_fn, _clone_inputs(inp))
+                    _sync_device(device)
+                    if callable(custom_cmp):
+                        cmp = custom_cmp(
+                            c_out,
+                            g_out,
+                            r_out,
+                            case=case,
+                            atol=atol_eff,
+                            rtol=rtol_eff,
+                        )
+                    else:
+                        cmp = _compare_outputs(
+                            c_out,
+                            g_out,
+                            r_out,
+                            atol=atol_eff,
+                            rtol=rtol_eff,
+                        )
+                    if not cmp["shape_dtype_ok"] or not cmp["finite_ok"]:
+                        rep_ok = False
+                        rep_reason = cmp["reason"]
+                        rep_max_abs = float("inf")
+                        rep_max_rel = float("inf")
+                        rep_within_tol = False
+                        break
+                    if not cmp["within_tol"]:
+                        rep_within_tol = False
+                        rep_reason = f"tol_excess={cmp['max_tol_excess']:.3e}"
+                    rep_max_abs = max(rep_max_abs, cmp["max_abs_error"])
+                    rep_max_rel = max(rep_max_rel, cmp["max_rel_error"])
+                    rep_drifts.append(cmp["signed_mean_drift"])
+
+                mean_drift = statistics.mean(rep_drifts) if rep_drifts else float("inf")
+                tol_ok = rep_ok and rep_within_tol
+                drift_ok = True if is_naive else (rep_ok and (abs(mean_drift) <= budget.max_abs_mean_drift))
+                case_correct = bool(tol_ok and drift_ok)
+                if not case_correct:
                     all_correct = False
-                    failure_category = "determinism"
-                    failure_summary = f"case={case_id} nondeterministic_repeated_input"
+                    if failure_summary is None:
+                        failure_category = "numerical_accuracy" if rep_ok else "runtime_or_shape"
+                        failure_summary = (
+                            f"case={case_id} reason={rep_reason} max_abs={rep_max_abs:.3e} "
+                            f"max_rel={rep_max_rel:.3e} mean_drift={mean_drift:.3e}"
+                        )
 
-            # Paired interleaved timing (with rotating cold-L2 inputs/outputs) & roofline estimation
-            timing = None
-            cand_mem_mb = None
-            base_mem_mb = None
-            roofline = None
-            if case_correct:
+                det_ok = True
+                if (not is_naive) and case_correct and budget.require_determinism:
+                    inp_d = make_inputs(case, seed=4000 + idx, device=device)
+                    o1 = _call_entry(cand_fn, _clone_inputs(inp_d))
+                    o2 = _call_entry(cand_fn, _clone_inputs(inp_d))
+                    _sync_device(device)
+                    det_ok = all(torch.equal(a, b) for a, b in zip(_flatten_tensors(o1), _flatten_tensors(o2)))
+                    if not det_ok:
+                        case_correct = False
+                        all_correct = False
+                        failure_category = "determinism"
+                        failure_summary = f"case={case_id} nondeterministic_repeated_input"
+
+                timing = None
+                cand_mem_mb = None
+                base_mem_mb = None
+                roofline = None
+                if case_correct:
+                    t_inp = make_inputs(case, seed=5000 + idx, device=device)
+                    in_bytes = tensor_bytes(t_inp)
+                    n_rot = 1 if is_naive else (3 if (in_bytes > 0 and in_bytes < 48 * 1024 * 1024) else 1)
+                    rot_pool = [t_inp] + [make_inputs(case, seed=5100 + idx * 17 + r, device=device) for r in range(1, n_rot)]
+                    if needs_grad:
+                        sample_out = _call_entry(base_fn, _clone_inputs(t_inp))
+                    else:
+                        with torch.no_grad():
+                            sample_out = _call_entry(base_fn, _clone_inputs(t_inp))
+                    out_bytes = tensor_bytes(sample_out)
+                    del sample_out
+                    timing = _measure_interleaved_timing(
+                        baseline_fn=base_fn,
+                        cand_fn=cand_fn,
+                        inputs=t_inp,
+                        device=device,
+                        warmup=max(2, warmup // 2) if is_naive else warmup,
+                        iters=max(8, iters // 2) if is_naive else iters,
+                        input_pool=rot_pool,
+                        flush_l2=not is_naive,
+                        interleaved=not is_naive,
+                    )
+                    del rot_pool
+                    if not is_naive:
+                        base_mem_mb = _measure_incremental_peak_mb(base_fn, t_inp, device=device)
+                        cand_mem_mb = _measure_incremental_peak_mb(cand_fn, t_inp, device=device)
+                        est_ctas = int(case.get("M")) if isinstance(case.get("M"), int) else None
+                        roofline = estimate_workload_roofline(
+                            bytes_read=in_bytes,
+                            bytes_written=out_bytes,
+                            measured_ms=timing["candidate_ms"],
+                            hardware_hint=gpu_name,
+                            estimated_ctas=est_ctas,
+                        )
+
+                max_abs_err_all = max(max_abs_err_all, rep_max_abs)
+                max_rel_err_all = max(max_rel_err_all, rep_max_rel)
+                if math.isfinite(mean_drift):
+                    max_drift_all = max(max_drift_all, abs(mean_drift))
+
+                workload_results.append(
+                    {
+                        "case_id": case_id,
+                        "correct": case_correct,
+                        "determinism_ok": det_ok,
+                        "candidate_ms": timing["candidate_ms"] if timing else None,
+                        "baseline_ms": timing["baseline_ms"] if timing else None,
+                        "speedup_vs_baseline": timing["speedup"] if timing else None,
+                        "candidate_peak_mb": cand_mem_mb,
+                        "baseline_peak_mb": base_mem_mb,
+                        "max_abs_error": rep_max_abs if math.isfinite(rep_max_abs) else None,
+                        "max_rel_error": rep_max_rel if math.isfinite(rep_max_rel) else None,
+                        "signed_mean_drift": mean_drift if math.isfinite(mean_drift) else None,
+                        "roofline": roofline,
+                        "sm_clock_start_mhz": timing.get("sm_clock_start_mhz") if timing else None,
+                        "sm_clock_end_mhz": timing.get("sm_clock_end_mhz") if timing else None,
+                        "raw_samples": {
+                            "candidate_ms": timing["candidate_samples_ms"] if timing else [],
+                            "baseline_ms": timing["baseline_samples_ms"] if timing else [],
+                        },
+                    }
+                )
+            except Exception as exc:
+                all_correct = False
+                failure_category = "runtime_exception"
+                failure_summary = f"case={case_id} {type(exc).__name__}: {exc}"
+                workload_results.append(
+                    {
+                        "case_id": case_id,
+                        "correct": False,
+                        "candidate_ms": None,
+                        "baseline_ms": None,
+                        "speedup_vs_baseline": None,
+                        "candidate_peak_mb": None,
+                        "baseline_peak_mb": None,
+                        "max_abs_error": None,
+                        "max_rel_error": None,
+                        "signed_mean_drift": None,
+                        "raw_samples": {},
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                break
+
+        # Stage 3: Robustness gate (skipped in naive profile)
+        robustness_report = None
+        robust_verdict = "UNCHECKED"
+        if all_correct and run_robustness and not is_naive:
+            rob_cases = list(spec_mod.get_robustness_workloads()) if hasattr(spec_mod, "get_robustness_workloads") else []
+            existing_rob_ids = {str(c.get("case_id")) for c in rob_cases}
+            first_w = workloads_spec[0] if workloads_spec else {}
+            if isinstance(first_w.get("M"), int) and isinstance(first_w.get("N"), int):
+                sample_n = int(first_w["N"])
+                for auto_case in (
+                    {"case_id": "auto_edge_m0_empty", "M": 0, "N": sample_n, "dist": "normal", "tol_scale": 1.0, "_auto_edge": "empty"},
+                    {"case_id": "auto_edge_m1_single", "M": 1, "N": sample_n, "dist": "normal", "tol_scale": 1.5, "_auto_edge": "singleton"},
+                    {"case_id": "auto_edge_noncontig_stride", "M": 131, "N": min(sample_n, 2048), "dist": "normal", "tol_scale": 1.5, "_auto_edge": "noncontig"},
+                ):
+                    if auto_case["case_id"] not in existing_rob_ids:
+                        rob_cases.append(auto_case)
+
+            passed = 0
+            rob_max_abs = 0.0
+            rob_max_rel = 0.0
+            rob_details: list[dict[str, Any]] = []
+            for ridx, rcase in enumerate(rob_cases):
+                rcase_id = str(rcase["case_id"])
+                try:
+                    rinp = make_inputs(rcase, seed=9000 + ridx, device=device)
+                    if rcase.get("_auto_edge") == "noncontig":
+                        rinp = _make_noncontiguous_inputs(rinp)
+                    needs_grad = bool(getattr(spec_mod, "NEEDS_GRAD", False))
+                    custom_cmp = getattr(spec_mod, "compare_outputs", None)
+                    custom_eval_case = getattr(spec_mod, "eval_case_outputs", None)
+                    if callable(custom_eval_case):
+                        g_out, r_out, c_out = custom_eval_case(golden_fn, base_fn, cand_fn, rinp, rcase)
+                    elif needs_grad:
+                        g_out = _call_entry(golden_fn, _clone_inputs(rinp))
+                        r_out = _call_entry(base_fn, _clone_inputs(rinp))
+                        c_out = _call_entry(cand_fn, _clone_inputs(rinp))
+                    else:
+                        with torch.no_grad():
+                            g_out = _call_entry(golden_fn, _clone_inputs(rinp))
+                            r_out = _call_entry(base_fn, _clone_inputs(rinp))
+                            c_out = _call_entry(cand_fn, _clone_inputs(rinp))
+                    _sync_device(device)
+                    if rcase.get("_auto_edge") == "empty":
+                        ct = _flatten_tensors(c_out)
+                        rt = _flatten_tensors(r_out)
+                        empty_ok = len(ct) == len(rt) and all(tuple(a.shape) == tuple(b.shape) and a.dtype == b.dtype and a.numel() == 0 for a, b in zip(ct, rt))
+                        cmp = {"shape_dtype_ok": empty_ok, "finite_ok": True, "within_tol": empty_ok, "max_abs_error": 0.0, "max_rel_error": 0.0, "reason": "ok" if empty_ok else "empty_shape_or_dtype_mismatch"}
+                        ok = empty_ok
+                    else:
+                        stress_scale = float(rcase.get("tol_scale", 2.0))
+                        if callable(custom_cmp):
+                            cmp = custom_cmp(
+                                c_out,
+                                g_out,
+                                r_out,
+                                case=rcase,
+                                atol=budget.max_abs_error * stress_scale,
+                                rtol=budget.max_rel_error * stress_scale,
+                            )
+                        else:
+                            cmp = _compare_outputs(
+                                c_out,
+                                g_out,
+                                r_out,
+                                atol=budget.max_abs_error * stress_scale,
+                                rtol=budget.max_rel_error * stress_scale,
+                            )
+                        ok = bool(cmp["shape_dtype_ok"] and cmp["finite_ok"] and cmp["within_tol"])
+                    if ok:
+                        passed += 1
+                    if math.isfinite(cmp["max_abs_error"]):
+                        rob_max_abs = max(rob_max_abs, cmp["max_abs_error"])
+                    if math.isfinite(cmp["max_rel_error"]):
+                        rob_max_rel = max(rob_max_rel, cmp["max_rel_error"])
+                    rob_details.append({"case_id": rcase_id, "passed": ok, **cmp})
+                except Exception as exc:
+                    rob_details.append(
+                        {"case_id": rcase_id, "passed": False, "reason": f"{type(exc).__name__}: {exc}"}
+                    )
+            robust_verdict = "ROBUST" if (rob_cases and passed == len(rob_cases)) else ("UNCHECKED" if not rob_cases else "NOT_ROBUST")
+            robustness_report = {
+                "verdict": robust_verdict,
+                "cases_passed": passed,
+                "cases_total": len(rob_cases),
+                "max_abs_error": rob_max_abs,
+                "max_rel_error": rob_max_rel,
+                "cases": rob_details,
+            }
+            if robust_verdict != "ROBUST":
+                failure_category = "robustness"
+                bad = [c["case_id"] for c in rob_details if not c["passed"]]
+                failure_summary = f"robustness failed on {bad}"
+
+        # Stage 4: Optional direct comparison vs release comparison parent
+        geomean_vs_rel = None
+        if (not is_naive) and all_correct and rel_parent_fn is not None:
+            rel_ratios: list[float] = []
+            for idx, case in enumerate(workloads_spec):
                 t_inp = make_inputs(case, seed=5000 + idx, device=device)
-                # Rotate up to 3 input copies when footprint is small (<48 MB) to avoid hot-L2 artifact
-                in_bytes = tensor_bytes(t_inp)
-                n_rot = 3 if (in_bytes > 0 and in_bytes < 48 * 1024 * 1024) else 1
-                rot_pool = [t_inp] + [make_inputs(case, seed=5100 + idx * 17 + r, device=device) for r in range(1, n_rot)]
-                with torch.no_grad():
-                    sample_out = _call_entry(base_fn, _clone_inputs(t_inp))
-                out_bytes = tensor_bytes(sample_out)
-                del sample_out
-                timing = _measure_interleaved_timing(
-                    baseline_fn=base_fn,
+                t_rel = _measure_interleaved_timing(
+                    baseline_fn=rel_parent_fn,
                     cand_fn=cand_fn,
                     inputs=t_inp,
                     device=device,
-                    warmup=warmup,
-                    iters=iters,
-                    input_pool=rot_pool,
+                    warmup=max(4, warmup // 2),
+                    iters=max(12, iters // 2),
                 )
-                del rot_pool
-                base_mem_mb = _measure_incremental_peak_mb(base_fn, t_inp, device=device)
-                cand_mem_mb = _measure_incremental_peak_mb(cand_fn, t_inp, device=device)
-                est_ctas = int(case.get("M")) if isinstance(case.get("M"), int) else None
-                roofline = estimate_workload_roofline(
-                    bytes_read=in_bytes,
-                    bytes_written=out_bytes,
-                    measured_ms=timing["candidate_ms"],
-                    hardware_hint=gpu_name,
-                    estimated_ctas=est_ctas,
-                )
+                if t_rel["speedup"] > 0:
+                    rel_ratios.append(t_rel["speedup"])
+            if len(rel_ratios) == len(workloads_spec):
+                geomean_vs_rel = math.exp(sum(math.log(x) for x in rel_ratios) / len(rel_ratios))
 
-            max_abs_err_all = max(max_abs_err_all, rep_max_abs)
-            max_rel_err_all = max(max_rel_err_all, rep_max_rel)
-            if math.isfinite(mean_drift):
-                max_drift_all = max(max_drift_all, abs(mean_drift))
-
-            workload_results.append(
-                {
-                    "case_id": case_id,
-                    "correct": case_correct,
-                    "determinism_ok": det_ok,
-                    "candidate_ms": timing["candidate_ms"] if timing else None,
-                    "baseline_ms": timing["baseline_ms"] if timing else None,
-                    "speedup_vs_baseline": timing["speedup"] if timing else None,
-                    "candidate_peak_mb": cand_mem_mb,
-                    "baseline_peak_mb": base_mem_mb,
-                    "max_abs_error": rep_max_abs if math.isfinite(rep_max_abs) else None,
-                    "max_rel_error": rep_max_rel if math.isfinite(rep_max_rel) else None,
-                    "signed_mean_drift": mean_drift if math.isfinite(mean_drift) else None,
-                    "roofline": roofline,
-                    "sm_clock_start_mhz": timing.get("sm_clock_start_mhz") if timing else None,
-                    "sm_clock_end_mhz": timing.get("sm_clock_end_mhz") if timing else None,
-                    "raw_samples": {
-                        "candidate_ms": timing["candidate_samples_ms"] if timing else [],
-                        "baseline_ms": timing["baseline_samples_ms"] if timing else [],
-                    },
-                }
-            )
-        except Exception as exc:
-            all_correct = False
-            failure_category = "runtime_exception"
-            failure_summary = f"case={case_id} {type(exc).__name__}: {exc}"
-            workload_results.append(
-                {
-                    "case_id": case_id,
-                    "correct": False,
-                    "candidate_ms": None,
-                    "baseline_ms": None,
-                    "speedup_vs_baseline": None,
-                    "candidate_peak_mb": None,
-                    "baseline_peak_mb": None,
-                    "max_abs_error": None,
-                    "max_rel_error": None,
-                    "signed_mean_drift": None,
-                    "raw_samples": {},
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
-            break
-
-    # Stage 3: Robustness gate (extra unshipped shapes + stress inputs)
-    robustness_report = None
-    robust_verdict = "UNCHECKED"
-    if all_correct and run_robustness:
-        rob_cases = list(spec_mod.get_robustness_workloads()) if hasattr(spec_mod, "get_robustness_workloads") else []
-        # Auto-append built-in boundary probes (M=0 empty, M=1 singleton, non-contiguous strided)
-        # when the spec uses standard (M, N) shape keys and hasn't already defined them.
-        existing_rob_ids = {str(c.get("case_id")) for c in rob_cases}
-        first_w = workloads_spec[0] if workloads_spec else {}
-        if isinstance(first_w.get("M"), int) and isinstance(first_w.get("N"), int):
-            sample_n = int(first_w["N"])
-            for auto_case in (
-                {"case_id": "auto_edge_m0_empty", "M": 0, "N": sample_n, "dist": "normal", "tol_scale": 1.0, "_auto_edge": "empty"},
-                {"case_id": "auto_edge_m1_single", "M": 1, "N": sample_n, "dist": "normal", "tol_scale": 1.5, "_auto_edge": "singleton"},
-                {"case_id": "auto_edge_noncontig_stride", "M": 131, "N": min(sample_n, 2048), "dist": "normal", "tol_scale": 1.5, "_auto_edge": "noncontig"},
-            ):
-                if auto_case["case_id"] not in existing_rob_ids:
-                    rob_cases.append(auto_case)
-
-        passed = 0
-        rob_max_abs = 0.0
-        rob_max_rel = 0.0
-        rob_details: list[dict[str, Any]] = []
-        for ridx, rcase in enumerate(rob_cases):
-            rcase_id = str(rcase["case_id"])
-            try:
-                rinp = make_inputs(rcase, seed=9000 + ridx, device=device)
-                if rcase.get("_auto_edge") == "noncontig":
-                    rinp = _make_noncontiguous_inputs(rinp)
-                with torch.no_grad():
-                    g_out = _call_entry(golden_fn, _clone_inputs(rinp))
-                    r_out = _call_entry(base_fn, _clone_inputs(rinp))
-                    c_out = _call_entry(cand_fn, _clone_inputs(rinp))
-                _sync_device(device)
-                # Empty tensor (M=0) check: verify exact shape/dtype/empty without NaN reductions
-                if rcase.get("_auto_edge") == "empty":
-                    ct = _flatten_tensors(c_out)
-                    rt = _flatten_tensors(r_out)
-                    empty_ok = len(ct) == len(rt) and all(tuple(a.shape) == tuple(b.shape) and a.dtype == b.dtype and a.numel() == 0 for a, b in zip(ct, rt))
-                    cmp = {"shape_dtype_ok": empty_ok, "finite_ok": True, "within_tol": empty_ok, "max_abs_error": 0.0, "max_rel_error": 0.0, "reason": "ok" if empty_ok else "empty_shape_or_dtype_mismatch"}
-                    ok = empty_ok
-                else:
-                    stress_scale = float(rcase.get("tol_scale", 2.0))
-                    cmp = _compare_outputs(
-                        c_out,
-                        g_out,
-                        r_out,
-                        atol=budget.max_abs_error * stress_scale,
-                        rtol=budget.max_rel_error * stress_scale,
-                    )
-                    ok = bool(cmp["shape_dtype_ok"] and cmp["finite_ok"] and cmp["within_tol"])
-                if ok:
-                    passed += 1
-                if math.isfinite(cmp["max_abs_error"]):
-                    rob_max_abs = max(rob_max_abs, cmp["max_abs_error"])
-                if math.isfinite(cmp["max_rel_error"]):
-                    rob_max_rel = max(rob_max_rel, cmp["max_rel_error"])
-                rob_details.append({"case_id": rcase_id, "passed": ok, **cmp})
-            except Exception as exc:
-                rob_details.append(
-                    {"case_id": rcase_id, "passed": False, "reason": f"{type(exc).__name__}: {exc}"}
-                )
-        robust_verdict = "ROBUST" if (rob_cases and passed == len(rob_cases)) else ("UNCHECKED" if not rob_cases else "NOT_ROBUST")
-        robustness_report = {
-            "verdict": robust_verdict,
-            "cases_passed": passed,
-            "cases_total": len(rob_cases),
-            "max_abs_error": rob_max_abs,
-            "max_rel_error": rob_max_rel,
-            "cases": rob_details,
-        }
-        if robust_verdict != "ROBUST":
-            failure_category = "robustness"
-            bad = [c["case_id"] for c in rob_details if not c["passed"]]
-            failure_summary = f"robustness failed on {bad}"
-
-    # Stage 4: Optional direct comparison vs release comparison parent
-    geomean_vs_rel = None
-    if all_correct and rel_parent_fn is not None:
-        rel_ratios: list[float] = []
-        for idx, case in enumerate(workloads_spec):
-            t_inp = make_inputs(case, seed=5000 + idx, device=device)
-            t_rel = _measure_interleaved_timing(
-                baseline_fn=rel_parent_fn,
-                cand_fn=cand_fn,
-                inputs=t_inp,
-                device=device,
-                warmup=max(4, warmup // 2),
-                iters=max(12, iters // 2),
-            )
-            if t_rel["speedup"] > 0:
-                rel_ratios.append(t_rel["speedup"])
-        if len(rel_ratios) == len(workloads_spec):
-            geomean_vs_rel = math.exp(sum(math.log(x) for x in rel_ratios) / len(rel_ratios))
-
-    gpu_lock_time_s = time.perf_counter() - t_gpu_start
-    compile_resources = collect_compile_resources(cand_mod)
+        gpu_lock_time_s = time.perf_counter() - t_gpu_lock_enter
+        compile_resources = {} if is_naive else collect_compile_resources(cand_mod)
 
     # Summarize SM clock drift & HBM roofline utilization across workloads
     clocks_obs = [
@@ -999,6 +1184,8 @@ def evaluate_candidate(
         "clock_summary": clock_summary,
         "mean_hbm_util_pct": mean_hbm_util_pct,
         "gpu_name": gpu_name,
+        "gate_profile": "naive" if is_naive else "strict",
+        "prelock_cpu_time_s": prelock_cpu_time_s,
         "compile_time_s": compile_time_s,
         "gpu_lock_time_s": gpu_lock_time_s,
         "wall_time_s": time.perf_counter() - t_total_start,

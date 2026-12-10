@@ -63,24 +63,28 @@ class LLMClient:
         temperature: float = 0.2,
         timeout_s: int = 180,
         max_retries: int = 3,
+        seed: int | None = None,
     ) -> None:
         self.model = model or os.environ.get("CKLAB_LLM_MODEL", "gpt-5.4")
         self.base_url = (base_url or os.environ.get("CKLAB_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         self.temperature = temperature
         self.timeout_s = timeout_s
         self.max_retries = max_retries
+        self.seed = seed
         self._api_key = _load_api_key()
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.total_calls = 0
 
     def chat(self, messages: list[dict[str, str]], max_tokens: int = 4096) -> str:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": max_tokens,
         }
+        if self.seed is not None:
+            payload["seed"] = int(self.seed)
         body = json.dumps(payload).encode("utf-8")
         last_err: Exception | None = None
         for attempt in range(self.max_retries):

@@ -95,6 +95,8 @@ class HyperPodClient:
         instance_type: str = "ml.p6-b300.48xlarge",
         shared_mount_pvc: str | None = None,
         shared_mount_check_path: str | None = None,
+        prelock_workers: int = 2,
+        lock_during_compile: bool = False,
     ) -> dict[str, Any]:
         if not image:
             raise ValueError("Missing worker container image: pass --image or set CKLAB_WORKER_IMAGE")
@@ -114,6 +116,7 @@ class HyperPodClient:
             if shared_mount_check_path
             else ""
         )
+        lock_flag = " --lock-during-compile" if lock_during_compile else ""
         cmd_str = (
             "set -euo pipefail; "
             "umask 0002; "
@@ -123,7 +126,8 @@ class HyperPodClient:
             "export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1; "
             f"export TRITON_CACHE_DIR=/tmp/cklab_triton_cache; mkdir -p \"$TRITON_CACHE_DIR\" {queue_dir}; "
             f"python -u -m cklab.gpu_worker serve --queue-dir {queue_dir} --device cuda "
-            f"--idle-timeout {idle_timeout_s} 2>&1 | tee -a {queue_dir}/worker.log"
+            f"--idle-timeout {idle_timeout_s} --prelock-workers {max(1, int(prelock_workers))}{lock_flag} "
+            f"2>&1 | tee -a {queue_dir}/worker.log"
         )
         labels: dict[str, str] = {"tool": "cklab"}
         if topic_id:
@@ -198,7 +202,7 @@ class SharedQueueEvaluator:
                         return hb
                 except Exception:
                     pass
-            time.sleep(2.0)
+            time.sleep(min(2.0, max(0.05, self.poll_interval_s)))
         raise TimeoutError(f"GPU worker did not become ready within {timeout_s}s at {self.queue_dir}")
 
     def signal_stop(self) -> None:
@@ -216,6 +220,8 @@ class SharedQueueEvaluator:
         run_robustness: bool = True,
         is_baseline_self: bool = False,
         release_parent_source_path: Path | None = None,
+        gate_profile: str = "strict",
+        lock_during_compile: bool | None = None,
     ) -> dict[str, Any]:
         req_id = f"req_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
         payload = {
@@ -230,8 +236,11 @@ class SharedQueueEvaluator:
             "run_robustness": run_robustness,
             "is_baseline_self": is_baseline_self,
             "release_parent_source_path": str(Path(release_parent_source_path).resolve()) if release_parent_source_path else None,
+            "gate_profile": gate_profile,
             "submitted_at": utc_now(),
         }
+        if lock_during_compile is not None:
+            payload["lock_during_compile"] = bool(lock_during_compile)
         tmp_req = self.pending_dir / f".{req_id}.json.tmp"
         final_req = self.pending_dir / f"{req_id}.json"
         tmp_req.write_text(json.dumps(payload, indent=2), encoding="utf-8")

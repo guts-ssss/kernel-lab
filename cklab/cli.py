@@ -13,7 +13,7 @@ from .models import TaskContract, load_json
 from .monitor import export_static_monitor, serve_monitor
 from .playbook import TrajectoryPlaybook, distill_run_to_playbook
 from .release_checker import audit_run_releases, promote_trial_to_release
-from .search import run_search_campaign
+from .search import audit_ablation_run, run_search_campaign
 from .verifier import evaluate_candidate
 
 
@@ -43,11 +43,11 @@ def cmd_init_run(args: argparse.Namespace) -> int:
 
 def cmd_search(args: argparse.Namespace) -> int:
     archive = RunArchive(Path(args.run_dir))
-    llm = LLMClient(model=args.model, base_url=args.llm_url, temperature=args.temperature)
+    llm = LLMClient(model=args.model or None, base_url=args.llm_url or None, temperature=args.temperature, seed=args.seed)
     playbook = TrajectoryPlaybook(Path(args.playbook_dir)) if args.playbook_dir else None
 
     if args.queue_dir:
-        qeval = SharedQueueEvaluator(Path(args.queue_dir))
+        qeval = SharedQueueEvaluator(Path(args.queue_dir), timeout_s=args.request_timeout)
         qeval.wait_for_worker_ready(timeout_s=args.worker_wait_s)
         evaluator = qeval.evaluate
     else:
@@ -65,8 +65,16 @@ def cmd_search(args: argparse.Namespace) -> int:
         max_trials=args.max_trials,
         parallel_children=args.parallel_children,
         auto_promote=not args.no_auto_promote,
+        exclude_task_ids_for_playbook=args.exclude_task_id or None,
         warmup=args.warmup,
         iters=args.iters,
+        gate_profile=args.gate_profile,
+        hardware_telemetry=(args.hardware_telemetry == "on"),
+        playbook_filter=args.playbook_filter,
+        playbook_readonly=args.playbook_readonly,
+        dedup_enabled=not args.no_dedup,
+        playbook_include_code=args.playbook_include_code,
+        plateau_breakout_rounds=args.plateau_breakout_rounds,
     )
     _pp(summary)
     return 0
@@ -126,6 +134,30 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0 if res["ok"] else 1
 
 
+def cmd_audit_ablation(args: argparse.Namespace) -> int:
+    archive = RunArchive(Path(args.run_dir))
+    if args.queue_dir:
+        qeval = SharedQueueEvaluator(Path(args.queue_dir), timeout_s=args.request_timeout)
+        qeval.wait_for_worker_ready(timeout_s=args.worker_wait_s)
+        evaluator = qeval.evaluate
+    else:
+        def _local_eval(**kwargs: Any) -> dict[str, Any]:
+            return evaluate_candidate(device=args.device, **kwargs)
+        evaluator = _local_eval
+
+    res = audit_ablation_run(
+        archive=archive,
+        evaluator=evaluator,
+        warmup=args.warmup,
+        iters=args.iters,
+        audit_all_passing=not args.claimed_best_only,
+    )
+    if args.out_json:
+        Path(args.out_json).write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+    _pp(res)
+    return 0
+
+
 def cmd_promote(args: argparse.Namespace) -> int:
     archive = RunArchive(Path(args.run_dir))
     res = promote_trial_to_release(archive, trial_id=args.trial_id, mechanism_summary=args.summary)
@@ -148,6 +180,8 @@ def cmd_worker_start(args: argparse.Namespace) -> int:
         instance_type=args.instance_type,
         shared_mount_pvc=args.shared_mount_pvc or None,
         shared_mount_check_path=args.shared_mount_check_path or None,
+        prelock_workers=args.prelock_workers,
+        lock_during_compile=args.lock_during_compile,
     )
     _pp({"job_id": created.get("id"), "name": created.get("name"), "phase": created.get("phase")})
     return 0
@@ -184,18 +218,34 @@ def cmd_compare_runs(args: argparse.Namespace) -> int:
                     first_gain_trial = i
             best_curve.append(round(cur_best, 4))
         releases = arc.query_readonly("SELECT version_id, speedup_vs_baseline FROM releases WHERE state='released' AND invalidated=0")
+        wall_traces = arc.query_readonly(
+            "SELECT payload_json FROM traces WHERE role='trial' AND action='wall_checkpoint' ORDER BY seq ASC"
+        )
+        wall_curve = [json.loads(r["payload_json"]) for r in wall_traces] if wall_traces else []
+        dedup_rows = arc.query_readonly("SELECT COUNT(*) AS n FROM traces WHERE action='dedup_hit'")
+        dedup_hits = int(dedup_rows[0]["n"]) if dedup_rows else 0
+        audit_rows = arc.query_readonly(
+            "SELECT payload_json FROM traces WHERE role='audit' AND action='uniform_blind_audit' ORDER BY seq DESC LIMIT 1"
+        )
+        blind_audit = json.loads(audit_rows[0]["payload_json"]) if audit_rows else None
         out.append(
             {
                 "run_id": meta["run_id"],
                 "task_id": meta["task_id"],
                 "playbook_mode": meta["playbook_mode"],
                 "trials": len(trials),
+                "dedup_hits": dedup_hits,
                 "correct": sum(1 for t in trials if t["correct"] == 1),
                 "robust": sum(1 for t in trials if t["correct"] == 1 and t["robust_verdict"] == "ROBUST"),
                 "releases": len(releases),
                 "best_speedup": round(cur_best, 4),
                 "first_trial_ge_1_25x": first_gain_trial,
                 "best_curve": best_curve,
+                "best_curve_by_wall_s": [
+                    {"elapsed_wall_s": w.get("elapsed_wall_s"), "best_speedup": w.get("best_speedup"), "trial_id": w.get("trial_id")}
+                    for w in wall_curve
+                ],
+                "uniform_blind_audit": blind_audit,
             }
         )
     _pp(out)
@@ -246,14 +296,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--run-dir", required=True)
     p_s.add_argument("--playbook-dir", default="")
     p_s.add_argument("--playbook-mode", default="off", choices=["off", "optional", "prior"])
-    p_s.add_argument("--controller", default="llm", choices=["llm", "ucb"])
+    p_s.add_argument("--playbook-filter", default="all", choices=["all", "hw_only", "trajectory_only"])
+    p_s.add_argument("--playbook-readonly", action="store_true")
+    p_s.add_argument("--playbook-include-code", action="store_true")
+    p_s.add_argument("--plateau-breakout-rounds", type=int, default=2)
+    p_s.add_argument("--exclude-task-id", action="append", default=[])
+    p_s.add_argument("--controller", default="llm", choices=["llm", "ucb", "greedy"])
+    p_s.add_argument("--gate-profile", default="strict", choices=["strict", "naive"])
+    p_s.add_argument("--hardware-telemetry", default="on", choices=["on", "off"])
+    p_s.add_argument("--no-dedup", action="store_true")
     p_s.add_argument("--model", default="")
     p_s.add_argument("--llm-url", default="")
     p_s.add_argument("--temperature", type=float, default=0.2)
+    p_s.add_argument("--seed", type=int, default=None)
     p_s.add_argument("--max-trials", type=int, default=8)
     p_s.add_argument("--parallel-children", type=int, default=2)
     p_s.add_argument("--queue-dir", default="")
     p_s.add_argument("--worker-wait-s", type=float, default=300.0)
+    p_s.add_argument("--request-timeout", type=float, default=360.0)
     p_s.add_argument("--device", default="cpu")
     p_s.add_argument("--warmup", type=int, default=8)
     p_s.add_argument("--iters", type=int, default=24)
@@ -285,6 +345,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_a.add_argument("--run-dir", required=True)
     p_a.set_defaults(func=cmd_audit)
 
+    p_aa = sub.add_parser("audit-ablation")
+    p_aa.add_argument("--run-dir", required=True)
+    p_aa.add_argument("--queue-dir", default="")
+    p_aa.add_argument("--worker-wait-s", type=float, default=300.0)
+    p_aa.add_argument("--request-timeout", type=float, default=360.0)
+    p_aa.add_argument("--device", default="cpu")
+    p_aa.add_argument("--warmup", type=int, default=8)
+    p_aa.add_argument("--iters", type=int, default=40)
+    p_aa.add_argument("--claimed-best-only", action="store_true")
+    p_aa.add_argument("--out-json", default="")
+    p_aa.set_defaults(func=cmd_audit_ablation)
+
     p_p = sub.add_parser("promote")
     p_p.add_argument("--run-dir", required=True)
     p_p.add_argument("--trial-id", required=True)
@@ -305,6 +377,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--gpus", type=int, default=1)
     p_ws.add_argument("--deadline", type=int, default=1800)
     p_ws.add_argument("--idle-timeout", type=int, default=900)
+    p_ws.add_argument("--prelock-workers", type=int, default=2)
+    p_ws.add_argument("--lock-during-compile", action="store_true")
     p_ws.set_defaults(func=cmd_worker_start)
 
     p_wst = sub.add_parser("worker-stop")

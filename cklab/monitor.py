@@ -12,9 +12,13 @@ Features:
 from __future__ import annotations
 
 import difflib
+import importlib.util
 import json
+import os
+import socket
 import threading
 import time
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -642,11 +646,16 @@ def collect_monitor_snapshot(
     }
 
 
-def render_monitor_html(initial_snapshot: dict[str, Any], live_mode: bool = False) -> str:
+def render_monitor_html(
+    initial_snapshot: dict[str, Any],
+    live_mode: bool = False,
+    auto_reload_s: int = 0,
+) -> str:
     template = UI_TEMPLATE_PATH.read_text(encoding="utf-8")
     payload_json = json.dumps(initial_snapshot, ensure_ascii=False).replace("</", "<\\/")
     html = template.replace("__CKLAB_INITIAL_SNAPSHOT__", payload_json)
     html = html.replace("__CKLAB_LIVE_MODE__", "true" if live_mode else "false")
+    html = html.replace("__CKLAB_AUTO_RELOAD_S__", str(max(0, int(auto_reload_s))))
     return html
 
 
@@ -657,6 +666,7 @@ def export_static_monitor(
     campaign_jsons: list[Path] | None = None,
     playbook_dir: Path | None = None,
     queue_dir: Path | None = None,
+    auto_reload_s: int = 0,
 ) -> dict[str, Any]:
     snap = collect_monitor_snapshot(
         runs_dirs=runs_dirs,
@@ -666,7 +676,7 @@ def export_static_monitor(
         queue_dir=queue_dir,
         include_sources=True,
     )
-    html = render_monitor_html(snap, live_mode=False)
+    html = render_monitor_html(snap, live_mode=False, auto_reload_s=auto_reload_s)
     out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
@@ -675,10 +685,216 @@ def export_static_monitor(
         "bytes": out_path.stat().st_size,
         "campaigns": len(snap["campaigns"]),
         "playbook_cards": len(snap["playbook_cards"]),
+        "auto_reload_s": max(0, int(auto_reload_s)),
     }
 
 
-def serve_monitor(
+def _load_apodex_share_client() -> tuple[Any, str] | None:
+    """Discover optional local share client + persisted token without printing secrets."""
+    candidates = [
+        Path.home() / ".config" / "apodex-share",
+    ]
+    env_dir = os.environ.get("APODEX_SHARE_CONFIG_DIR")
+    if env_dir:
+        candidates.insert(0, Path(env_dir))
+    for cfg_dir in candidates:
+        script = cfg_dir / "apodex_share.py"
+        if not script.is_file():
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("cklab_apodex_share", script)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.STATE_DIR = cfg_dir
+            mod.TOKEN_FILE = cfg_dir / "token"
+            mod.STATE_FILE = cfg_dir / "state.json"
+            tok = mod.token_load()
+            if tok:
+                return mod, tok
+        except Exception:
+            continue
+    return None
+
+
+def _pick_free_port(host: str, preferred: int = 8776) -> int:
+    for p in (preferred, 0):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((host, p))
+                return int(s.getsockname()[1])
+        except OSError:
+            continue
+    return preferred
+
+
+class LiveMonitorSession:
+    """Auto-opened, continuously updating monitor for a running cklab campaign.
+
+    Starts a background localhost live server (5s `/api/snapshot` polling), attempts to
+    open the desktop browser when a GUI session is present, and optionally publishes +
+    updates an internal Apodex Share URL (with 15s seamless DOM auto-refresh) so remote
+    and multi-agent users can click one stable link and watch every trial live.
+    """
+
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        playbook_dir: Path | None = None,
+        queue_dir: Path | None = None,
+        host: str = "127.0.0.1",
+        port: int = 8776,
+        enable_http: bool = True,
+        enable_share: bool = True,
+        open_browser: bool = True,
+        share_reload_s: int = 15,
+        title: str | None = None,
+    ) -> None:
+        self.run_dir = Path(run_dir).resolve()
+        self.playbook_dir = Path(playbook_dir).resolve() if playbook_dir else None
+        self.queue_dir = Path(queue_dir).resolve() if queue_dir else None
+        self.host = host
+        self.port = port
+        self.enable_http = enable_http
+        self.enable_share = enable_share
+        self.open_browser = open_browser
+        self.share_reload_s = max(5, int(share_reload_s))
+        self.title = title or f"cklab Live Monitor · {self.run_dir.name}"
+        self.monitor_html_path = self.run_dir / "monitor.html"
+        self.state_path = self.run_dir / "monitor_session.json"
+
+        self.local_url: str | None = None
+        self.share_id: str | None = None
+        self.share_url: str | None = None
+        self.browser_opened: bool = False
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._share_client: tuple[Any, str] | None = None
+        self._final_synced: bool = False
+
+        if self.state_path.exists():
+            try:
+                prev = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if prev.get("share_id"):
+                    self.share_id = str(prev["share_id"])
+                if prev.get("share_url"):
+                    self.share_url = str(prev["share_url"])
+            except Exception:
+                pass
+
+    def start(self) -> dict[str, Any]:
+        if self.enable_http:
+            self._start_http_server()
+        if self.enable_share:
+            self._share_client = _load_apodex_share_client()
+        self.sync(final=False)
+        if self.open_browser:
+            target = self.local_url or self.share_url
+            if target and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.uname().sysname == "Darwin"):
+                try:
+                    self.browser_opened = bool(webbrowser.open(target))
+                except Exception:
+                    self.browser_opened = False
+        info = self.info()
+        self._persist_state(info)
+        return info
+
+    def _start_http_server(self) -> None:
+        actual_port = _pick_free_port(self.host, self.port)
+        self.port = actual_port
+        server = _build_monitor_http_server(
+            host=self.host,
+            port=actual_port,
+            runs_dirs=[],
+            run_dirs=[self.run_dir],
+            campaign_jsons=[],
+            playbook_dir=self.playbook_dir,
+            queue_dir=self.queue_dir,
+        )
+        self._server = server
+        self.local_url = f"http://{self.host}:{actual_port}"
+        self._thread = threading.Thread(target=server.serve_forever, name="cklab-live-monitor", daemon=True)
+        self._thread.start()
+
+    def sync(self, *, final: bool = False) -> dict[str, Any]:
+        if final:
+            self._final_synced = True
+        reload_s = 0 if final else self.share_reload_s
+        export_static_monitor(
+            out_path=self.monitor_html_path,
+            run_dirs=[self.run_dir],
+            playbook_dir=self.playbook_dir,
+            queue_dir=self.queue_dir,
+            auto_reload_s=reload_s,
+        )
+        if self._share_client is not None:
+            mod, tok = self._share_client
+            try:
+                if self.share_id:
+                    res = mod.act_update(
+                        tok,
+                        self.share_id,
+                        title=self.title + ("" if final else " [LIVE]"),
+                        path=str(self.monitor_html_path),
+                    )
+                else:
+                    res = mod.act_publish(
+                        tok,
+                        title=self.title + ("" if final else " [LIVE]"),
+                        path=str(self.monitor_html_path),
+                        visibility="internal",
+                        summary=f"cklab real-time Trial/Version optimization dashboard for {self.run_dir.name}",
+                        tags=["cklab", "live-monitor"],
+                    )
+                if isinstance(res, dict):
+                    self.share_id = str(res.get("id") or self.share_id or "") or None
+                    self.share_url = str(res.get("url") or self.share_url or "") or None
+            except Exception:
+                pass
+        info = self.info()
+        self._persist_state(info)
+        return info
+
+    def info(self) -> dict[str, Any]:
+        return {
+            "local_url": self.local_url,
+            "share_url": self.share_url,
+            "share_id": self.share_id,
+            "monitor_html": str(self.monitor_html_path),
+            "browser_opened": self.browser_opened,
+            "updated_at": utc_now(),
+        }
+
+    def _persist_state(self, info: dict[str, Any]) -> None:
+        try:
+            tmp = self.state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(info, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except OSError:
+            pass
+
+    def stop(self) -> None:
+        if not self._final_synced:
+            try:
+                self.sync(final=True)
+            except Exception:
+                pass
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+
+def _build_monitor_http_server(
     host: str = "127.0.0.1",
     port: int = 8776,
     runs_dirs: list[Path] | None = None,
@@ -686,8 +902,7 @@ def serve_monitor(
     campaign_jsons: list[Path] | None = None,
     playbook_dir: Path | None = None,
     queue_dir: Path | None = None,
-) -> None:
-    """Start a localhost-only read-only live monitoring dashboard server."""
+) -> ThreadingHTTPServer:
     lock = threading.Lock()
     cache: dict[str, Any] = {"ts": 0.0, "data": None}
 
@@ -781,7 +996,28 @@ def serve_monitor(
         def log_message(self, format: str, *args: Any) -> None:
             pass
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def serve_monitor(
+    host: str = "127.0.0.1",
+    port: int = 8776,
+    runs_dirs: list[Path] | None = None,
+    run_dirs: list[Path] | None = None,
+    campaign_jsons: list[Path] | None = None,
+    playbook_dir: Path | None = None,
+    queue_dir: Path | None = None,
+) -> None:
+    """Start a localhost-only read-only live monitoring dashboard server."""
+    server = _build_monitor_http_server(
+        host=host,
+        port=port,
+        runs_dirs=runs_dirs,
+        run_dirs=run_dirs,
+        campaign_jsons=campaign_jsons,
+        playbook_dir=playbook_dir,
+        queue_dir=queue_dir,
+    )
     print(f"[cklab-monitor] Live read-only dashboard at http://{host}:{port}", flush=True)
     try:
         server.serve_forever()

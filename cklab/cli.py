@@ -11,7 +11,7 @@ from .archive import RunArchive
 from .hyperpod import DEFAULT_IMAGE, DEFAULT_TOPIC_ID, FSxPoolEvaluator, FSxQueueEvaluator, HyperPodClient
 from .llm import LLMClient
 from .models import TaskContract, load_json
-from .monitor import export_static_monitor, serve_monitor
+from .monitor import LiveMonitorSession, export_static_monitor, serve_monitor
 from .playbook import TrajectoryPlaybook, distill_run_to_playbook
 from .release_checker import audit_run_releases, promote_trial_to_release
 from .scaffold import DEFAULT_PROD_PLAYBOOK_DIR, DEFAULT_WORKSPACE, VALID_TEMPLATES, init_task_scaffold, load_task_config
@@ -173,6 +173,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     pool_eval: FSxPoolEvaluator | None = None
     hp: HyperPodClient | None = None
     active_queue_dir: Path | None = None
+    live_mon: LiveMonitorSession | None = None
+    monitor_info: dict[str, Any] = {"monitor_html": str(monitor_html)}
 
     try:
         if args.queue_dir:
@@ -228,13 +230,37 @@ def cmd_run(args: argparse.Namespace) -> int:
 
             evaluator = _local_eval
 
-        def _refresh_monitor(_round_idx: int, _info: dict[str, Any]) -> None:
-            export_static_monitor(
-                out_path=monitor_html,
-                run_dirs=[run_dir],
+        if not args.no_live_monitor:
+            live_mon = LiveMonitorSession(
+                run_dir=run_dir,
                 playbook_dir=playbook.playbook_dir if playbook is not None else None,
                 queue_dir=active_queue_dir,
+                port=args.monitor_port,
+                enable_http=True,
+                enable_share=not args.no_share_monitor,
+                open_browser=not args.no_open_browser,
+                title=f"cklab Live · {contract.name} ({run_id})",
             )
+            monitor_info = live_mon.start()
+            print(
+                f"[cklab:{run_id}] Live monitor ready: "
+                + (f"share={monitor_info['share_url']} " if monitor_info.get("share_url") else "")
+                + (f"local={monitor_info['local_url']} " if monitor_info.get("local_url") else "")
+                + f"html={monitor_info['monitor_html']}",
+                flush=True,
+            )
+
+        def _refresh_monitor(_round_idx: int, _info: dict[str, Any]) -> None:
+            nonlocal monitor_info
+            if live_mon is not None:
+                monitor_info = live_mon.sync(final=False)
+            else:
+                export_static_monitor(
+                    out_path=monitor_html,
+                    run_dirs=[run_dir],
+                    playbook_dir=playbook.playbook_dir if playbook is not None else None,
+                    queue_dir=active_queue_dir,
+                )
 
         llm = LLMClient(model=model or None, base_url=llm_url or None, temperature=temperature, seed=seed)
         search_summary = run_search_campaign(
@@ -257,6 +283,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         distill_res = None
         if (not args.no_distill) and playbook is not None:
             distill_res = distill_run_to_playbook(archive=archive, playbook=playbook, llm_client=None)
+        if live_mon is not None:
+            monitor_info = live_mon.sync(final=True)
+        else:
             _refresh_monitor(0, {})
 
         result = {
@@ -264,11 +293,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             "search": search_summary,
             "audit": audit_res,
             "distill": distill_res,
+            "monitor": monitor_info,
             "monitor_html": str(monitor_html),
         }
         _pp(result)
         return 0
     finally:
+        if live_mon is not None:
+            live_mon.stop()
         if pool_eval is not None:
             pool_eval.close(signal_workers_stop=bool(spawned_jobs))
         if hp is not None and spawned_jobs:
@@ -887,6 +919,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-auto-promote", action="store_true")
     p_run.add_argument("--no-compile-repair", action="store_true")
     p_run.add_argument("--no-distill", action="store_true")
+    p_run.add_argument("--monitor-port", type=int, default=8776, help="Preferred localhost port for auto-opened live monitor")
+    p_run.add_argument("--no-live-monitor", action="store_true", help="Disable auto-opened live HTTP/Share monitor during run")
+    p_run.add_argument("--no-share-monitor", action="store_true", help="Keep localhost live monitor but skip remote Share live sync")
+    p_run.add_argument("--no-open-browser", action="store_true", help="Do not invoke desktop webbrowser.open()")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.set_defaults(func=cmd_run)
 

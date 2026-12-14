@@ -23,7 +23,7 @@ from cklab.hardware_model import estimate_workload_roofline
 from cklab.hyperpod import FSxPoolEvaluator, FSxQueueEvaluator
 from cklab.llm import LLMClient
 from cklab.models import MetricBudget, TaskContract, dump_json
-from cklab.monitor import collect_monitor_snapshot, export_static_monitor
+from cklab.monitor import LiveMonitorSession, collect_monitor_snapshot, export_static_monitor
 from cklab.playbook import TrajectoryPlaybook, distill_run_to_playbook
 from cklab.release_checker import (
     audit_run_releases,
@@ -1301,9 +1301,15 @@ class TestCKLab(unittest.TestCase):
                 "--parallel", "1",
                 "--warmup", "1",
                 "--iters", "2",
+                "--no-share-monitor",
+                "--no-open-browser",
+                "--monitor-port", "0",
             ])
         self.assertEqual(rc, 0)
         self.assertTrue((run_dir / "monitor.html").exists())
+        self.assertTrue((run_dir / "monitor_session.json").exists())
+        final_html = (run_dir / "monitor.html").read_text(encoding="utf-8")
+        self.assertIn("const AUTO_RELOAD_S = 0;", final_html)
         self.assertEqual(cli_main(["status", str(run_dir)]), 0)
         self.assertEqual(cli_main(["status", str(run_dir), "--json"]), 0)
         self.assertEqual(cli_main(["playbook-doctor", "--playbook-dir", str(pb_dir)]), 0)
@@ -1324,6 +1330,71 @@ class TestCKLab(unittest.TestCase):
         self.assertAlmostEqual(compute_sol_score(1.0, 1.0, 0.5), 0.5, places=5)
         self.assertAlmostEqual(compute_sol_score(0.5, 1.0, 0.5), 1.0, places=5)
         self.assertAlmostEqual(compute_sol_score(0.75, 1.0, 0.5), 0.75, places=5)
+
+    def test_live_monitor_session_http_poll_and_auto_refresh_share_sync(self) -> None:
+        import urllib.request
+
+        tdir = self.root / "live_mon_task"
+        init_task_scaffold(tdir, template="forward", name="live_op", trials=1)
+        contract, _, _ = load_task_config(tdir)
+        base_code = Path(contract.baseline_source_path).read_text(encoding="utf-8")
+        run_dir = self.root / "live_mon_run"
+        arc = RunArchive.init_run(run_dir, "live_mon_run", contract, base_code, playbook_mode="off")
+
+        publish_calls: list[dict] = []
+        update_calls: list[dict] = []
+
+        class FakeShareMod:
+            @staticmethod
+            def act_publish(tok: str, **kw: object) -> dict:
+                publish_calls.append(dict(kw))
+                return {"id": "share_live_123", "url": "https://s.apodex.site/share_live_123"}
+
+            @staticmethod
+            def act_update(tok: str, aid: str, **kw: object) -> dict:
+                update_calls.append({"aid": aid, **kw})
+                return {"id": aid, "url": f"https://s.apodex.site/{aid}"}
+
+        with mock.patch("cklab.monitor._load_apodex_share_client", return_value=(FakeShareMod, "fake-tok")):
+            mon = LiveMonitorSession(
+                run_dir=run_dir,
+                port=0,
+                enable_http=True,
+                enable_share=True,
+                open_browser=False,
+                share_reload_s=10,
+                title="Live Test",
+            )
+            info = mon.start()
+            try:
+                self.assertIsNotNone(info["local_url"])
+                self.assertEqual(info["share_url"], "https://s.apodex.site/share_live_123")
+                self.assertEqual(len(publish_calls), 1)
+                self.assertIn("[LIVE]", publish_calls[0]["title"])
+                live_html_on_disk = (run_dir / "monitor.html").read_text(encoding="utf-8")
+                self.assertIn("const AUTO_RELOAD_S = 10;", live_html_on_disk)
+
+                # Live localhost HTTP server serves LIVE_MODE=true HTML and /api/snapshot JSON
+                with urllib.request.urlopen(info["local_url"] + "/", timeout=5) as r_idx:
+                    body_idx = r_idx.read().decode("utf-8")
+                self.assertIn("const LIVE_MODE = true;", body_idx)
+                with urllib.request.urlopen(info["local_url"] + "/api/snapshot", timeout=5) as r_api:
+                    snap_api = json.loads(r_api.read().decode("utf-8"))
+                self.assertEqual(len(snap_api["campaigns"]), 1)
+
+                # Register a new trial and sync -> updates the SAME share_id in place
+                arc.register_trial(base_code + "\n# v2\n", "baseline", "test_dir", "test_hyp")
+                mon.sync(final=False)
+                self.assertEqual(len(update_calls), 1)
+                self.assertEqual(update_calls[0]["aid"], "share_live_123")
+            finally:
+                mon.stop()
+
+        # Final stop writes final snapshot with AUTO_RELOAD_S = 0 and strips [LIVE] tag
+        self.assertEqual(len(update_calls), 2)
+        self.assertEqual(update_calls[-1]["title"], "Live Test")
+        final_html = (run_dir / "monitor.html").read_text(encoding="utf-8")
+        self.assertIn("const AUTO_RELOAD_S = 0;", final_html)
 
 if __name__ == "__main__":
     unittest.main()

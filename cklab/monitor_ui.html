@@ -543,6 +543,7 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
 (function() {
   'use strict';
   const LIVE_MODE = __CKLAB_LIVE_MODE__;
+  const AUTO_RELOAD_S = __CKLAB_AUTO_RELOAD_S__;
   const NS = 'http://www.w3.org/2000/svg';
   let SNAPSHOT = JSON.parse(document.getElementById('cklab-data').textContent);
 
@@ -553,7 +554,7 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
     highlightMode: 'all',
     inspTab: 'overview',
     feedTab: 'traces',
-    autoPoll: LIVE_MODE,
+    autoPoll: LIVE_MODE || AUTO_RELOAD_S > 0,
     edges: { derives: true, sealed_as: true, release_chain: true, informs: true, rolled_back: true },
     cam: { x: 24, y: 24, k: 1 },
     codeCache: {},
@@ -603,7 +604,15 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
       $('#btn-auto').style.display = '';
       livePill.className = 'pill live';
       liveTxt.textContent = state.autoPoll ? 'LIVE · 5s' : 'LIVE · PAUSED';
+    } else if (AUTO_RELOAD_S > 0) {
+      $('#btn-refresh').style.display = '';
+      $('#btn-auto').style.display = '';
+      $('#btn-auto').textContent = `自动刷新 ${AUTO_RELOAD_S}s`;
+      livePill.className = 'pill live';
+      liveTxt.textContent = state.autoPoll ? `LIVE SYNC · ${AUTO_RELOAD_S}s` : 'LIVE SYNC · PAUSED';
     } else {
+      $('#btn-refresh').style.display = 'none';
+      $('#btn-auto').style.display = 'none';
       livePill.className = 'pill';
       liveTxt.textContent = 'STATIC SNAPSHOT';
     }
@@ -1321,11 +1330,35 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
 
   async function pollSnapshot() {
     try {
-      const resp = await fetch('/api/snapshot', { cache: 'no-store' });
-      if (!resp.ok) return;
-      SNAPSHOT = await resp.json();
-      populateSelector();
-      renderAll(false);
+      if (LIVE_MODE) {
+        const resp = await fetch('/api/snapshot', { cache: 'no-store' });
+        if (!resp.ok) return;
+        SNAPSHOT = await resp.json();
+        populateSelector();
+        renderAll(false);
+        return;
+      }
+      if (AUTO_RELOAD_S > 0 && /^https?:/.test(window.location.protocol)) {
+        const sep = window.location.href.includes('?') ? '&' : '?';
+        const resp = await fetch(`${window.location.href}${sep}_ts=${Date.now()}`, { cache: 'no-store' });
+        if (!resp.ok) return;
+        const htmlText = await resp.text();
+        const doc = new DOMParser().parseFromString(htmlText, 'text/html');
+        const dataEl = doc.getElementById('cklab-data');
+        if (!dataEl) return;
+        const nextSnap = JSON.parse(dataEl.textContent);
+        if (nextSnap && nextSnap.generated_at !== SNAPSHOT.generated_at) {
+          SNAPSHOT = nextSnap;
+          populateSelector();
+          renderAll(false);
+        }
+        if (/const AUTO_RELOAD_S = 0;/.test(htmlText)) {
+          state.autoPoll = false;
+          $('#btn-auto').classList.remove('active');
+          $('#live-pill').className = 'pill';
+          $('#live-pill-text').textContent = 'COMPLETED SNAPSHOT';
+        }
+      }
     } catch {}
   }
   $('#btn-refresh').addEventListener('click', pollSnapshot);
@@ -1336,6 +1369,8 @@ table.tbl td.num, table.tbl th.num { text-align: right; font-family: var(--mono)
   });
   if (LIVE_MODE) {
     setInterval(() => { if (state.autoPoll) pollSnapshot(); }, 5000);
+  } else if (AUTO_RELOAD_S > 0) {
+    setInterval(() => { if (state.autoPoll) pollSnapshot(); }, AUTO_RELOAD_S * 1000);
   }
 
   populateSelector();

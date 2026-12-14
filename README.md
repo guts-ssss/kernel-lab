@@ -23,6 +23,8 @@
 - [测量与验收](references/evaluation.md)
 - [实验记录与续接](references/records.md)
 - [轨迹复用与可视化监控工具 (`cklab`)](references/cklab-tooling.md)
+- [自主运行 Skill 协议 (`cklab` Zero-Command Skill)](references/cklab-skill.md)
+- [跨 Agent 框架零命令复用 Prompt 模板](references/agent-prompts.md)
 
 ## 配套工具 (`cklab`)
 

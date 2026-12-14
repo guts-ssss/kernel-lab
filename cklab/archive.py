@@ -466,6 +466,40 @@ class RunArchive:
             self.write_continuation_unlocked()
             return rec
 
+    def update_trial_source(self, trial_id: str, new_code: str, reason: str = "compile_self_repair") -> dict[str, Any]:
+        """Atomically update a pre-execution trial's source after compile self-repair and sync its ledger hashes."""
+        validate_trial_id(trial_id)
+        with self._write_lock():
+            tdir = self.candidates_dir / trial_id
+            src_path = tdir / "source.py"
+            if not src_path.exists():
+                raise FileNotFoundError(f"Trial source not found: {src_path}")
+            src_path.write_text(new_code, encoding="utf-8")
+            new_sha = sha256_text(new_code)
+            new_ast = effective_python_ast_hash(new_code)
+            new_dedup = canonical_code_hash(new_code)
+            trial_json_path = tdir / "trial.json"
+            if trial_json_path.exists():
+                tmeta = load_json(trial_json_path)
+                tmeta["source_sha256"] = new_sha
+                tmeta["ast_sha256"] = new_ast
+                tmeta["code_dedup_hash"] = new_dedup
+                tmeta["repaired_reason"] = reason
+                dump_json(trial_json_path, tmeta)
+            ev = {
+                "event_type": "trial_source_updated",
+                "trial_id": trial_id,
+                "reason": reason,
+                "source_path": str(src_path),
+                "source_sha256": new_sha,
+                "ast_sha256": new_ast,
+                "code_dedup_hash": new_dedup,
+            }
+            self._append_event(ev)
+            self.rebuild_db_unlocked()
+            self.write_continuation_unlocked()
+            return ev
+
     def record_execution(
         self,
         trial_id: str,
@@ -651,6 +685,16 @@ class RunArchive:
                             ev["code_dedup_hash"],
                             ev.get("state", "untested"),
                             ev["created_at"],
+                        ),
+                    )
+                elif et == "trial_source_updated":
+                    conn.execute(
+                        "UPDATE trials SET source_sha256 = ?, ast_sha256 = ?, code_dedup_hash = ? WHERE trial_id = ?",
+                        (
+                            ev["source_sha256"],
+                            ev["ast_sha256"],
+                            ev["code_dedup_hash"],
+                            ev["trial_id"],
                         ),
                     )
                 elif et == "execution_recorded":

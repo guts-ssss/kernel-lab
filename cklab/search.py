@@ -29,6 +29,58 @@ from .verifier import static_anti_cheat_check
 EvalCallable = Callable[..., dict[str, Any]]
 
 
+BLACKWELL_CUTLASS_CPP_CONTRACT = """
+Blackwell SM100 / SM103 CUDA C++ & CUTLASS v4.4 API Contract (applies whenever writing native CUDA C++ / load_inline / CUTLASS):
+- NEVER write `using Tensor = at::Tensor;` or `using namespace at;` in any file including CUTLASS/CuTe headers — it collides with `cute::Tensor` (`error: "Tensor" is ambiguous`). Spell `at::Tensor` or `torch::Tensor` explicitly.
+- Always `#include <math_constants.h>` or use `-INFINITY` (never undefined `CUDART_INF_F`); use `c10::cuda::CUDAGuard` directly without redeclaring `namespace at::cuda`.
+- NVFP4 SM100 BlockScaled (`cutlass::arch::Sm100`, `OpClassBlockScaledTensorOp`): use `ElementA = cutlass::nv_float4_t<cutlass::float_e2m1_t>`, `AlignmentA = AlignmentB = 32`; `MainloopArguments` pointers MUST use `ElementA::DataType const*` (`cutlass::float_e2m1_t const*`) and `ElementA::ScaleFactorType const*` (`cutlass::float_ue4m3_t const*`), NEVER `ElementA const*`. Default `LinearCombination` epilogue supports device-pointer `alpha_ptr` + residual `ptr_C` directly.
+- FP8 SM100 Blockwise/Groupwise (`1x128` x `128x128`): include `cutlass/detail/blockwise_scale_layout.hpp` and use `cutlass::detail::Sm100BlockwiseScaleConfig<1, 128, 128>` + `KernelScheduleSm100Blockwise`.
+- Architecture target: compile SM100 `tcgen05` kernels with `-gencode=arch=compute_100f,code=sm_100f` on B300 (`sm_100a` on B200), NEVER plain `sm_103` (plain `sm_103` disables `CUTE_ARCH_TCGEN05_*` and triggers device-side asserts).
+- Workspace caches MUST be keyed ONLY by `(device, shape/grid)` — NEVER by tensor `data_ptr()`, because allocators/eval harnesses shift addresses across iterations.
+""".strip()
+
+
+def _is_repairable_compile_or_jit_failure(eval_res: dict[str, Any]) -> bool:
+    """Return True when a trial failed due to a localizable compile / JIT / syntax error."""
+    if eval_res.get("correct"):
+        return False
+    fcat = str(eval_res.get("failure_category") or "").lower()
+    fsum = str(eval_res.get("failure_summary") or "")
+    fsum_l = fsum.lower()
+    if fcat in ("compile_error", "compile_or_launch", "import_error", "import_or_syntax", "syntax_error"):
+        return True
+    jit_markers = (
+        "compilationerror",
+        "dslruntimeerror",
+        "ninja: build stopped",
+        "error: identifier",
+        "error: no matching",
+        'error: "tensor" is ambiguous',
+        "cannot cast ",
+        "ptxas ",
+        "nvcc ",
+        "c++ compiler",
+        "syntaxerror",
+        "indentationerror",
+        "nameerror",
+        "attributeerror: module 'triton",
+    )
+    if any(m in fsum_l for m in jit_markers):
+        return True
+    if fcat == "runtime_error" and ("tl." in fsum and "at " in fsum):
+        return True
+    return False
+
+
+def _compact_error_head_tail(text: str, max_len: int = 260) -> str:
+    s = str(text or "").replace("\n", " | ").strip()
+    if len(s) <= max_len:
+        return s
+    head = max_len // 3
+    tail = max_len - head - 5
+    return f"{s[:head]} ... {s[-tail:]}"
+
+
 def _format_archive_summary(
     archive: RunArchive,
     max_rows: int = 24,
@@ -43,6 +95,24 @@ def _format_archive_summary(
     )
     if not rows:
         return "(empty archive)"
+    # Pin `baseline` + top-4 elite valid trials so early strong ancestors are never evicted
+    # from context during longer 32-64 trial campaigns.
+    valid_ranked: list[tuple[float, str]] = []
+    for r in rows:
+        if (
+            r["trial_id"] != "baseline"
+            and r.get("correct") == 1
+            and r.get("robust_verdict") != "NOT_ROBUST"
+            and r.get("geomean_speedup_vs_baseline") is not None
+        ):
+            valid_ranked.append((float(r["geomean_speedup_vs_baseline"]), str(r["trial_id"])))
+    valid_ranked.sort(reverse=True)
+    pinned_ids = {tid for _, tid in valid_ranked[:4]} | {"baseline"}
+    recent_rows = rows[-max_rows:]
+    recent_ids = {r["trial_id"] for r in recent_rows}
+    pinned_extra = [r for r in rows if r["trial_id"] in pinned_ids and r["trial_id"] not in recent_ids]
+    shown_rows = pinned_extra + recent_rows
+
     if hardware_telemetry:
         lines = [
             "trial_id | parent | state | ok | robust | spd_vs_base | med_ms | peak_mb | regs/spills/smem | hbm_util | direction / error"
@@ -51,13 +121,13 @@ def _format_archive_summary(
         lines = [
             "trial_id | parent | state | ok | robust | spd_vs_base | med_ms | peak_mb | direction / error"
         ]
-    for r in rows[-max_rows:]:
+    for r in shown_rows:
         spd = f"{r['geomean_speedup_vs_baseline']:.3f}x" if r["geomean_speedup_vs_baseline"] is not None else "-"
         ms = f"{r['median_latency_ms']:.3f}" if r["median_latency_ms"] is not None else "-"
         mb = f"{r['peak_memory_mb']:.1f}" if r["peak_memory_mb"] is not None else "-"
         tail = str(r["direction"] or "")[:75]
         if r["correct"] != 1 and r.get("failure_summary"):
-            tail += f" [FAIL({r.get('failure_category')}): {str(r['failure_summary'])[:90]}]"
+            tail += f" [FAIL({r.get('failure_category')}): {_compact_error_head_tail(r['failure_summary'], 260)}]"
         if hardware_telemetry:
             regs = r.get("max_n_regs")
             spills = r.get("max_n_spills")
@@ -92,8 +162,16 @@ def _format_archive_summary(
             (b_exec,),
         )
         if wrows:
-            lines.append(f"\nPer-workload breakdown of current best (`{best[0]['trial_id']}`):")
-            for w in wrows:
+            # Sort slowest / lowest-speedup workloads first so the controller targets real drag shapes.
+            wrows_sorted = sorted(
+                wrows,
+                key=lambda w: (
+                    float(w["speedup_vs_baseline"]) if w.get("speedup_vs_baseline") is not None else 999.0,
+                    -(float(w["candidate_ms"]) if w.get("candidate_ms") is not None else 0.0),
+                ),
+            )
+            lines.append(f"\nPer-workload breakdown of current best (`{best[0]['trial_id']}`, lowest-speedup bottlenecks first):")
+            for w in wrows_sorted:
                 rf_note = ""
                 if hardware_telemetry and (w.get("regime") or w.get("hbm_floor_ms")):
                     rf_note = (
@@ -417,6 +495,8 @@ def _generate_child_candidate(
     playbook_mode: str,
     gate_profile: str = "strict",
     hardware_telemetry: bool = True,
+    repair_error: str = "",
+    previous_attempt_code: str = "",
 ) -> str:
     """Generate a complete Python kernel file for one child direction, with pre-GPU static self-repair."""
     parent_code = parent_path.read_text(encoding="utf-8")
@@ -438,6 +518,7 @@ def _generate_child_candidate(
         if hardware_telemetry
         else "You are an expert GPU kernel engineer writing PyTorch + Triton or native CUDA C++ (`load_inline`) Python modules.\n"
     )
+    hw_contract_block = f"\n{BLACKWELL_CUTLASS_CPP_CONTRACT}\n" if hardware_telemetry else ""
     sys_prompt = (
         f"{hw_role}"
         "Hard requirements:\n"
@@ -450,7 +531,19 @@ def _generate_child_candidate(
         "7. Accumulate reductions (means, variances, dot products, softmax sums) in `tl.float32` before casting output to target dtype.\n"
         "8. Keep Triton code compatible with Triton 3.x / PyTorch 2.12+ / CUDA 13.0 on B300.\n"
         "9. Focus on maximum GPU throughput: minimize HBM roundtrips, fuse stages, optimize warp/block occupancy, vectorize loads/stores, avoid unnecessary dtype casts or launch overhead.\n"
+        f"{hw_contract_block}"
     )
+
+    repair_section = ""
+    if repair_error:
+        attempt_snip = previous_attempt_code[:18000] if previous_attempt_code else ""
+        repair_section = (
+            "\n\n!! COMPILE / JIT SELF-REPAIR REQUIRED !!\n"
+            "Your previous attempt failed to compile/import with this exact diagnostic:\n"
+            f"```\n{repair_error[:3500]}\n```\n"
+            + (f"Previous attempt:\n```python\n{attempt_snip}\n```\n" if attempt_snip else "")
+            + "Fix ONLY the root cause of the compile/JIT/API error while preserving the optimization direction and public entry signature.\n"
+        )
 
     user_prompt = (
         f"Task: {contract.name} (`{contract.task_id}`, family=`{contract.operator_family}`, hw=`{contract.hardware_target}`, dtype=`{contract.dtype}`)\n"
@@ -459,6 +552,7 @@ def _generate_child_candidate(
         f"Assigned optimization direction: {direction}\n"
         f"Hypothesis: {hypothesis}\n"
         f"{pb_section}\n"
+        f"{repair_section}"
         f"Write the complete improved Python implementation exporting `{contract.public_entry_symbol}`. "
         "Return ONLY the ```python ... ``` code block."
     )
@@ -522,6 +616,10 @@ def run_search_campaign(
     dedup_enabled: bool = True,
     playbook_include_code: bool = False,
     plateau_breakout_rounds: int = 2,
+    compile_self_repair: bool = True,
+    strict_dtype_match: bool = True,
+    suppress_high_hurt: bool = True,
+    on_round_complete: Callable[[int, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run or warm-resume a kernel optimization campaign until max_trials is reached."""
     if gate_profile not in ("strict", "naive"):
@@ -590,7 +688,15 @@ def run_search_campaign(
             query_text=f"{contract.name} {contract.notes} {spec_summary[:500]}",
             exclude_task_ids=excl_tasks,
             exclude_run_ids=[run_id],
+            max_winning=2,
+            max_stepping=1,
+            max_anti=1,
+            max_hardware=1,
             card_filter=playbook_filter,
+            strict_dtype_match=strict_dtype_match,
+            suppress_high_hurt=suppress_high_hurt,
+            min_score=1.5,
+            diversify_source_tasks=True,
         )
         playbook_prompt = playbook.format_for_prompt(retrieved_cards, include_code=playbook_include_code)
         hw_only_prompt = playbook.format_for_prompt(
@@ -637,6 +743,9 @@ def run_search_campaign(
             "playbook_readonly": playbook_readonly,
             "playbook_include_code": playbook_include_code,
             "plateau_breakout_rounds": plateau_breakout_rounds,
+            "compile_self_repair": compile_self_repair,
+            "strict_dtype_match": strict_dtype_match,
+            "suppress_high_hurt": suppress_high_hurt,
             "dedup_enabled": dedup_enabled,
             "llm_model": llm.model,
             "llm_temperature": llm.temperature,
@@ -649,6 +758,8 @@ def run_search_campaign(
     completed_trials = int(existing_trials)
     round_idx = 0
     dedup_hits = 0
+    compile_repairs_used = 0
+    compile_repairs_succeeded = 0
     consecutive_no_progress_rounds = 0
     plateau_rounds = 0
     max_dedup_retries = max(4, max_trials)
@@ -801,9 +912,12 @@ def run_search_campaign(
             continue
         consecutive_no_progress_rounds = 0
 
-        def _eval_one(item: tuple[dict[str, Any], dict[str, Any], Path]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float]:
+        def _eval_one(
+            item: tuple[dict[str, Any], dict[str, Any], Path],
+        ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float, bool]:
             exp_i, trec_i, rel_src_i = item
             tid_i = trec_i["trial_id"]
+            cand_path_i = Path(trec_i["source_path"])
             if verbose:
                 print(f"[cklab:{run_id}] Evaluating {tid_i} (parent={exp_i['parent_id']}): {exp_i['direction'][:70]}", flush=True)
             eval_res_i = _invoke_evaluator(
@@ -811,7 +925,7 @@ def run_search_campaign(
                 {
                     "task_spec_path": spec_path,
                     "baseline_source_path": baseline_src,
-                    "candidate_source_path": Path(trec_i["source_path"]),
+                    "candidate_source_path": cand_path_i,
                     "public_entry_symbol": contract.public_entry_symbol,
                     "budget": contract.budget,
                     "warmup": warmup,
@@ -822,11 +936,63 @@ def run_search_campaign(
                     "gate_profile": gate_profile,
                 },
             )
-            return exp_i, trec_i, eval_res_i, time.perf_counter() - t_campaign_start
+            repaired_i = False
+            if compile_self_repair and _is_repairable_compile_or_jit_failure(eval_res_i):
+                repaired_i = True
+                prev_code_i = cand_path_i.read_text(encoding="utf-8") if cand_path_i.exists() else ""
+                err_diag = str(eval_res_i.get("failure_summary") or "")
+                if verbose:
+                    print(f"[cklab:{run_id}] {tid_i} hit compile/JIT error; running 1x self-repair...", flush=True)
+                try:
+                    prow_i = parent_rows.get(exp_i["parent_id"]) or parent_rows.get("baseline")
+                    p_path_i = Path(prow_i["source_path"]) if prow_i else baseline_src
+                    p_note_i = (
+                        f"speedup={prow_i.get('geomean_speedup_vs_baseline')}, "
+                        f"median_ms={prow_i.get('median_latency_ms')}, robust={prow_i.get('robust_verdict')}"
+                        if prow_i
+                        else "baseline"
+                    )
+                    fixed_code_i = _generate_child_candidate(
+                        llm=llm,
+                        contract=contract,
+                        problem_spec_text=spec_text,
+                        parent_id=exp_i["parent_id"],
+                        parent_path=p_path_i,
+                        parent_metrics_note=p_note_i,
+                        direction=exp_i["direction"],
+                        hypothesis=exp_i["hypothesis"],
+                        playbook_prompt=round_playbook_prompt,
+                        playbook_mode=playbook_mode,
+                        gate_profile=gate_profile,
+                        hardware_telemetry=hardware_telemetry,
+                        repair_error=err_diag,
+                        previous_attempt_code=prev_code_i,
+                    )
+                    if fixed_code_i and fixed_code_i.strip() and fixed_code_i.strip() != prev_code_i.strip():
+                        archive.update_trial_source(tid_i, fixed_code_i, reason="compile_self_repair")
+                        eval_res_i = _invoke_evaluator(
+                            evaluator,
+                            {
+                                "task_spec_path": spec_path,
+                                "baseline_source_path": baseline_src,
+                                "candidate_source_path": cand_path_i,
+                                "public_entry_symbol": contract.public_entry_symbol,
+                                "budget": contract.budget,
+                                "warmup": warmup,
+                                "iters": iters,
+                                "run_robustness": gate_profile == "strict",
+                                "is_baseline_self": False,
+                                "release_parent_source_path": rel_src_i,
+                                "gate_profile": gate_profile,
+                            },
+                        )
+                except Exception as exc:
+                    archive.record_trace("child", "compile_repair_error", str(exc)[:200], {"trial_id": tid_i, "error": str(exc)}, trial_id=tid_i)
+            return exp_i, trec_i, eval_res_i, time.perf_counter() - t_campaign_start, repaired_i
 
         # Submit all children in this round concurrently so lock-decoupled GPU workers
         # can overlap Stage 1 CPU prep across children while serializing GPU lock execution.
-        evaluated_batch: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], float]] = []
+        evaluated_batch: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], float, bool]] = []
         if len(round_batch) == 1:
             evaluated_batch.append(_eval_one(round_batch[0]))
         else:
@@ -836,10 +1002,21 @@ def run_search_campaign(
                     evaluated_batch.append(fut.result())
 
         best_before_round = running_best
-        for exp, trec, eval_res, elapsed_wall_s in evaluated_batch:
+        for exp, trec, eval_res, elapsed_wall_s, repaired in evaluated_batch:
             tid = trec["trial_id"]
             completed_trials += 1
             eval_res["elapsed_wall_s"] = round(elapsed_wall_s, 3)
+            if repaired:
+                compile_repairs_used += 1
+                if eval_res.get("correct"):
+                    compile_repairs_succeeded += 1
+                archive.record_trace(
+                    "child",
+                    "compile_self_repair",
+                    f"{tid} repaired -> correct={eval_res.get('correct')}",
+                    {"trial_id": tid, "succeeded": bool(eval_res.get("correct")), "failure_category": eval_res.get("failure_category")},
+                    trial_id=tid,
+                )
 
             p_row = parent_rows.get(exp["parent_id"])
             p_spd = float(p_row["geomean_speedup_vs_baseline"]) if (p_row and p_row.get("geomean_speedup_vs_baseline")) else 1.0
@@ -920,6 +1097,21 @@ def run_search_campaign(
         else:
             plateau_rounds += 1
 
+        if on_round_complete is not None:
+            try:
+                on_round_complete(
+                    round_idx,
+                    {
+                        "round": round_idx,
+                        "completed_trials": completed_trials,
+                        "max_trials": max_trials,
+                        "running_best": round(running_best, 4),
+                        "plateau_rounds": plateau_rounds,
+                    },
+                )
+            except Exception as exc:
+                archive.record_trace("campaign", "round_hook_error", str(exc)[:200], {"round": round_idx, "error": str(exc)})
+
     best_rows = archive.query_readonly("SELECT * FROM v_best_correct LIMIT 1")
     releases = archive.query_readonly("SELECT * FROM releases WHERE state='released' AND invalidated=0 ORDER BY version_id ASC")
     all_nonbase = archive.query_readonly("SELECT * FROM v_scored_trials WHERE is_baseline = 0 ORDER BY trial_id ASC")
@@ -940,6 +1132,8 @@ def run_search_campaign(
         "wall_time_s": round(time.perf_counter() - t_campaign_start, 2),
         "trials_executed": len(all_nonbase),
         "dedup_hits": dedup_hits,
+        "compile_repairs_used": compile_repairs_used,
+        "compile_repairs_succeeded": compile_repairs_succeeded,
         "correct_trials": correct_cnt,
         "robust_trials": robust_cnt,
         "releases_count": len(releases),

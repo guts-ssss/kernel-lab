@@ -273,8 +273,12 @@ class TrajectoryPlaybook:
                 # Rule of 3 (from SGLang JIT skill): promote a pattern to a shared helper once
                 # empirically verified across >= 3 distinct tasks with more wins than regressions.
                 ready_promote = 1 if (distinct_tasks >= 3 and helped > hurt) else 0
-                # Laplace-smoothed empirical confidence in [0.2, 2.0]
-                conf = (1.5 + 1.2 * helped + 0.3 * neutral) / (1.5 + helped + neutral + 1.5 * hurt)
+                # Laplace-smoothed empirical confidence in [0.2, 2.0].
+                # Neutral trials (no regression, e.g. plateau refinement near 0.90+ SOL) should
+                # preserve confidence (~1.0), not decay it toward 0.3 as if they were failures;
+                # helped trials boost confidence above 1.0, and hurt trials penalize it.
+                conf = (2.0 + 1.45 * helped + 1.0 * neutral) / (2.0 + helped + neutral + 1.5 * hurt)
+                conf = max(0.2, min(2.0, conf))
                 conn.execute(
                     "INSERT OR REPLACE INTO cards VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
@@ -348,6 +352,12 @@ class TrajectoryPlaybook:
         max_anti: int = 3,
         max_hardware: int = 2,
         card_filter: str = "all",
+        strict_dtype_match: bool = True,
+        suppress_high_hurt: bool = True,
+        min_score: float = 0.0,
+        min_win_speedup: float = 1.0,
+        min_win_sol: float | None = None,
+        diversify_source_tasks: bool = True,
     ) -> dict[str, list[dict[str, Any]]]:
         """Retrieve relevant cross-task cards with strict contamination exclusion.
 
@@ -355,6 +365,14 @@ class TrajectoryPlaybook:
           - "all": hardware lessons + winning transitions + stepping stones + anti-patterns
           - "hw_only": only `hardware_lesson` cards (hardware-prior ablation A3)
           - "trajectory_only": only cross-task distilled trajectory cards
+        strict_dtype_match:
+          - When True, trajectory cards (`winning_transition`, `stepping_stone`, `anti_pattern`)
+            must share the exact precision/dtype family with the target task (preventing e.g.
+            NVFP4 scale/packing trajectories from being retrieved into FP8 tasks).
+            Universal `hardware_lesson` cards remain exempt.
+        suppress_high_hurt:
+          - When True, auto-retire trajectory cards whose empirical cross-task feedback shows
+            clear net harm (`hurt >= 5` and `helped / (helped + hurt) < 0.20`).
         """
         if card_filter not in ("all", "hw_only", "trajectory_only"):
             raise ValueError(f"Unsupported card_filter: {card_filter!r}")
@@ -366,6 +384,21 @@ class TrajectoryPlaybook:
         btags = set(bottleneck_tags or [])
         q_tokens = set(re.findall(r"[a-z0-9_]+", query_text.lower()))
 
+        def _dtype_compatible(card_dt: str, target_dt: str) -> bool:
+            c_dt = (card_dt or "").lower().strip()
+            t_dt = (target_dt or "").lower().strip()
+            if not c_dt or not t_dt or c_dt == t_dt:
+                return True
+            # Quantized precision families (nvfp4 / fp4 / fp8 / int8 / int4) have incompatible
+            # tensor-core instructions, scale-factor layouts, and packing semantics and must
+            # never cross-pollinate when strict_dtype_match is enabled.
+            quant_families = ("nvfp4", "fp4", "fp8", "int8", "int4")
+            c_qf = next((q for q in quant_families if q in c_dt), None)
+            t_qf = next((q for q in quant_families if q in t_dt), None)
+            if c_qf is not None or t_qf is not None:
+                return c_qf == t_qf
+            return c_dt == t_dt
+
         scored: list[tuple[float, dict[str, Any]]] = []
         for c in all_cards:
             if c["source_task_id"] in excl_tasks or c["source_run_id"] in excl_runs:
@@ -374,6 +407,14 @@ class TrajectoryPlaybook:
                 continue
             if card_filter == "trajectory_only" and c["card_type"] == "hardware_lesson":
                 continue
+            if c["card_type"] != "hardware_lesson":
+                if strict_dtype_match and not _dtype_compatible(c.get("dtype", ""), dtype):
+                    continue
+                if suppress_high_hurt:
+                    h_cnt = int(c.get("helped_count") or 0)
+                    u_cnt = int(c.get("hurt_count") or 0)
+                    if u_cnt >= 5 and (h_cnt + u_cnt) > 0 and (h_cnt / float(h_cnt + u_cnt)) < 0.20:
+                        continue
             score = 0.0
             c_btags = set(json.loads(c["bottleneck_tags_json"] or "[]"))
             c_mtags = set(json.loads(c["mechanism_tags_json"] or "[]"))
@@ -409,27 +450,160 @@ class TrajectoryPlaybook:
 
             # Weight by measured gain (for winning/stepping) and empirical confidence
             spd_b = float(c.get("speedup_vs_baseline") or 1.0)
+            ev_obj = json.loads(c["evidence_json"] or "{}")
             if c["card_type"] in ("winning_transition", "stepping_stone", "hardware_lesson"):
                 score += min(2.0, max(0.0, spd_b - 1.0) * 0.5)
+                if ev_obj.get("mean_sol_score") is not None:
+                    # Reward genuinely higher-SOL trajectories proportionally (e.g. 0.94 vs 0.72)
+                    score += max(0.0, float(ev_obj["mean_sol_score"]) - 0.50) * 4.0
             score *= float(c.get("confidence_score") or 1.0)
 
             c_out = dict(c)
             c_out["retrieval_score"] = round(score, 4)
             c_out["bottleneck_tags"] = sorted(c_btags)
             c_out["mechanism_tags"] = sorted(c_mtags)
-            c_out["evidence"] = json.loads(c["evidence_json"] or "{}")
+            c_out["evidence"] = ev_obj
             scored.append((score, c_out))
 
         scored.sort(key=lambda x: (-x[0], -(x[1].get("speedup_vs_baseline") or 0.0)))
-        winning = [c for _, c in scored if c["card_type"] == "winning_transition"][:max_winning]
-        hardware = [c for _, c in scored if c["card_type"] == "hardware_lesson"][:max_hardware]
-        stepping = [c for _, c in scored if c["card_type"] == "stepping_stone"][:max_stepping]
-        anti = [c for _, c in scored if c["card_type"] == "anti_pattern"][:max_anti]
+
+        def _pick_group(ctype: str, limit: int, *, apply_win_gates: bool = False) -> list[dict[str, Any]]:
+            cands: list[dict[str, Any]] = []
+            for sc, c in scored:
+                if c["card_type"] != ctype:
+                    continue
+                if min_score > 0.0 and sc < min_score:
+                    continue
+                if apply_win_gates:
+                    if min_win_speedup > 1.0 and float(c.get("speedup_vs_baseline") or 1.0) < min_win_speedup:
+                        continue
+                    if min_win_sol is not None:
+                        ev_sol = (c.get("evidence") or {}).get("mean_sol_score")
+                        if ev_sol is not None and float(ev_sol) < min_win_sol:
+                            continue
+                cands.append(c)
+            if not diversify_source_tasks or limit <= 1:
+                return cands[:limit]
+            picked: list[dict[str, Any]] = []
+            seen_src: set[str] = set()
+            for c in cands:
+                st = str(c.get("source_task_id") or "")
+                if st not in seen_src:
+                    picked.append(c)
+                    seen_src.add(st)
+                    if len(picked) >= limit:
+                        return picked
+            for c in cands:
+                if c not in picked:
+                    picked.append(c)
+                    if len(picked) >= limit:
+                        break
+            return picked
+
+        winning = _pick_group("winning_transition", max_winning, apply_win_gates=True)
+        hardware = _pick_group("hardware_lesson", max_hardware)
+        stepping = _pick_group("stepping_stone", max_stepping)
+        anti = _pick_group("anti_pattern", max_anti)
         return {
             "winning": winning,
             "hardware_lessons": hardware,
             "stepping_stones": stepping,
             "anti_patterns": anti,
+        }
+
+    def doctor(self, prune_high_hurt: bool = False) -> dict[str, Any]:
+        """Inspect Playbook health: type counts, dtype breakdown, Rule-of-3 promotions, and toxic cards."""
+        if not self.db_path.exists():
+            self.rebuild_db()
+        cards = self.list_cards()
+        by_type: dict[str, int] = {}
+        by_dtype: dict[str, int] = {}
+        toxic: list[dict[str, Any]] = []
+        promote_ready: list[dict[str, Any]] = []
+        for c in cards:
+            ct = c["card_type"]
+            by_type[ct] = by_type.get(ct, 0) + 1
+            dt = c["dtype"]
+            by_dtype[dt] = by_dtype.get(dt, 0) + 1
+            h = int(c.get("helped_count") or 0)
+            u = int(c.get("hurt_count") or 0)
+            if ct != "hardware_lesson" and u >= 5 and (h + u) > 0 and (h / float(h + u)) < 0.20:
+                toxic.append({
+                    "card_id": c["card_id"],
+                    "card_type": ct,
+                    "dtype": dt,
+                    "helped": h,
+                    "hurt": u,
+                    "confidence": round(float(c.get("confidence_score") or 0.0), 3),
+                    "title": c["title"],
+                })
+            if int(c.get("ready_for_helper_promotion") or 0) == 1:
+                promote_ready.append({
+                    "card_id": c["card_id"],
+                    "distinct_helped_tasks": int(c.get("distinct_helped_tasks") or 0),
+                    "helped": h,
+                    "hurt": u,
+                    "title": c["title"],
+                })
+
+        pruned_ids: list[str] = []
+        if prune_high_hurt and toxic:
+            toxic_set = {t["card_id"] for t in toxic}
+            with self._write_lock():
+                kept = [c for c in self._iter_jsonl(self.cards_ledger) if c.get("card_id") not in toxic_set]
+                tmp = self.cards_ledger.with_suffix(".jsonl.tmp")
+                tmp.write_text(
+                    "\n".join(json.dumps(c, ensure_ascii=False, sort_keys=True) for c in kept) + ("\n" if kept else ""),
+                    encoding="utf-8",
+                )
+                tmp.replace(self.cards_ledger)
+                self._rebuild_db_unlocked()
+            pruned_ids = sorted(toxic_set)
+
+        return {
+            "playbook_dir": str(self.playbook_dir),
+            "total_cards": len(cards) - len(pruned_ids),
+            "by_type": by_type,
+            "by_dtype": by_dtype,
+            "toxic_high_hurt_cards": toxic,
+            "pruned_card_ids": pruned_ids,
+            "ready_for_helper_promotion": promote_ready,
+        }
+
+    def merge_from(self, other_dir: Path, *, min_win_sol: float = 0.70, skip_high_hurt: bool = True) -> dict[str, Any]:
+        """Import high-quality non-toxic cards from another Playbook directory (idempotent)."""
+        other = TrajectoryPlaybook(Path(other_dir))
+        if not other.db_path.exists():
+            other.rebuild_db()
+        raw_by_id = {c["card_id"]: c for c in other._iter_jsonl(other.cards_ledger) if c.get("card_id")}
+        to_add: list[dict[str, Any]] = []
+        skipped_low_quality = 0
+        skipped_toxic = 0
+        for row in other.list_cards():
+            cid = row["card_id"]
+            raw = raw_by_id.get(cid)
+            if not raw:
+                continue
+            ct = row["card_type"]
+            h = int(row.get("helped_count") or 0)
+            u = int(row.get("hurt_count") or 0)
+            if skip_high_hurt and ct != "hardware_lesson" and u >= 5 and (h + u) > 0 and (h / float(h + u)) < 0.20:
+                skipped_toxic += 1
+                continue
+            if ct == "winning_transition":
+                ev = raw.get("evidence") or {}
+                msol = ev.get("mean_sol_score")
+                if msol is not None and float(msol) < min_win_sol:
+                    skipped_low_quality += 1
+                    continue
+            to_add.append(raw)
+        added = self.add_cards(to_add)
+        return {
+            "source": str(other_dir),
+            "added_count": len(added),
+            "skipped_low_quality": skipped_low_quality,
+            "skipped_toxic": skipped_toxic,
+            "total_cards_after": len(self.list_cards()),
         }
 
     def format_for_prompt(self, retrieved: dict[str, list[dict[str, Any]]], include_code: bool = False) -> str:
@@ -507,6 +681,7 @@ def distill_run_to_playbook(
     playbook: TrajectoryPlaybook,
     llm_client: Any | None = None,
     min_gain_ratio: float = 1.04,
+    min_win_speedup: float = 1.10,
 ) -> dict[str, Any]:
     """Distill a completed run's lineage archive into reusable TrajectoryCards."""
     meta = archive.get_run_meta()
@@ -566,9 +741,11 @@ def distill_run_to_playbook(
         )
 
         # 1. Winning transitions (valid + clear gain over parent or strong overall gain)
+        # Quality gate: require meaningful overall speedup >= min_win_speedup so suboptimal
+        # runs still record anti_patterns without polluting winning_transition retrieval.
         if is_valid and cand_spd is not None:
             gain_vs_parent = cand_spd / parent_spd if parent_spd > 0 else cand_spd
-            if gain_vs_parent >= min_gain_ratio or tid == best_id:
+            if cand_spd >= min_win_speedup and (gain_vs_parent >= min_gain_ratio or tid == best_id):
                 card_id = f"card_win_{sha256_text(meta['run_id'] + ':' + tid)[:10]}"
                 title = f"{r['direction'][:80]}"
                 pattern = (

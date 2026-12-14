@@ -66,7 +66,12 @@ class LLMClient:
         seed: int | None = None,
     ) -> None:
         self.model = model or os.environ.get("CKLAB_LLM_MODEL", "gpt-5.4")
-        self.base_url = (base_url or os.environ.get("CKLAB_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        self.base_url = (
+            base_url
+            or os.environ.get("CKLAB_LLM_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).rstrip("/")
         self.temperature = temperature
         self.timeout_s = timeout_s
         self.max_retries = max_retries
@@ -112,11 +117,23 @@ class LLMClient:
         raise RuntimeError(f"LLM call failed after {self.max_retries} attempts: {last_err}")
 
     def complete_json(self, user_prompt: str, system: str = "You are a GPU kernel optimization expert. Return valid JSON only.") -> Any:
-        out = self.chat(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_prompt},
-            ],
-            max_tokens=4096,
-        )
-        return extract_json_object(out)
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_prompt},
+        ]
+        last_err: Exception | None = None
+        for attempt in range(3):
+            out = self.chat(messages, max_tokens=4096)
+            try:
+                return extract_json_object(out)
+            except json.JSONDecodeError as exc:
+                last_err = exc
+                if attempt < 2:
+                    messages.append({"role": "assistant", "content": out[:2000]})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"Your previous reply was not valid JSON ({exc}). Return ONLY a valid JSON object without extra prose.",
+                        }
+                    )
+        raise RuntimeError(f"LLM did not return valid JSON after 3 attempts: {last_err}")

@@ -16,9 +16,11 @@ from unittest import mock
 from pathlib import Path
 
 from cklab.archive import RunArchive
+from cklab.adapters.sol_execbench import compute_sol_score, sanitize_b200_solution
+from cklab.cli import main as cli_main
 from cklab.gpu_worker import run_worker_daemon
 from cklab.hardware_model import estimate_workload_roofline
-from cklab.hyperpod import FSxQueueEvaluator
+from cklab.hyperpod import FSxPoolEvaluator, FSxQueueEvaluator
 from cklab.llm import LLMClient
 from cklab.models import MetricBudget, TaskContract, dump_json
 from cklab.monitor import collect_monitor_snapshot, export_static_monitor
@@ -28,6 +30,7 @@ from cklab.release_checker import (
     check_candidate_for_release,
     promote_trial_to_release,
 )
+from cklab.scaffold import VALID_TEMPLATES, from_torch_module, init_task_scaffold, load_task_config
 from cklab.search import (
     _controller_propose_llm,
     _format_archive_summary,
@@ -935,6 +938,392 @@ class TestCKLab(unittest.TestCase):
         pre2 = {r["tag"]: (r["t0"], r["t1"]) for r in recs2 if r["phase"] == "prelock"}
         pre2_overlap = min(pre2["A"][1], pre2["B"][1]) - max(pre2["A"][0], pre2["B"][0])
         self.assertLessEqual(pre2_overlap, 0.002, f"lock_during_compile=True should serialize prelock, got {pre2}")
+
+    def test_playbook_strict_dtype_gate_and_high_hurt_retirement(self) -> None:
+        pb = TrajectoryPlaybook(self.root / "pb_gates")
+        pb.seed_blackwell_hardware_lessons()
+        pb.add_cards([
+            {
+                "card_id": "card_nvfp4_win",
+                "card_type": "winning_transition",
+                "title": "NVFP4 native scale GEMM",
+                "source_run_id": "run_nv",
+                "source_task_id": "task_nv",
+                "source_trial_id": "trial_001",
+                "operator_family": "nvfp4_linear",
+                "hardware_target": "b300_sm103",
+                "dtype": "nvfp4_bf16",
+                "bottleneck_tags": ["sol_execbench", "nvfp4_bf16"],
+                "mechanism_tags": ["cublas"],
+                "bottleneck_signature": "nvfp4 linear",
+                "actionable_pattern": "use cublaslt nvfp4",
+                "evidence": {"mean_sol_score": 0.90},
+                "speedup_vs_parent": 2.0,
+                "speedup_vs_baseline": 5.5,
+            },
+            {
+                "card_id": "card_fp8_good",
+                "card_type": "winning_transition",
+                "title": "FP8 blockwise Triton GEMM",
+                "source_run_id": "run_fp8_a",
+                "source_task_id": "task_fp8_a",
+                "source_trial_id": "trial_002",
+                "operator_family": "fp8_mlp",
+                "hardware_target": "b300_sm103",
+                "dtype": "fp8_bf16",
+                "bottleneck_tags": ["sol_execbench", "fp8_bf16"],
+                "mechanism_tags": ["triton"],
+                "bottleneck_signature": "fp8 mlp",
+                "actionable_pattern": "use triton fp8",
+                "evidence": {"mean_sol_score": 0.94},
+                "speedup_vs_parent": 1.5,
+                "speedup_vs_baseline": 5.7,
+            },
+            {
+                "card_id": "card_fp8_toxic",
+                "card_type": "winning_transition",
+                "title": "Toxic low-SOL FP8 card",
+                "source_run_id": "run_fp8_b",
+                "source_task_id": "task_fp8_b",
+                "source_trial_id": "trial_003",
+                "operator_family": "fp8_moe",
+                "hardware_target": "b300_sm103",
+                "dtype": "fp8_bf16",
+                "bottleneck_tags": ["sol_execbench", "fp8_bf16", "fp8_moe"],
+                "mechanism_tags": ["triton"],
+                "bottleneck_signature": "fp8 moe",
+                "actionable_pattern": "bad pattern",
+                "evidence": {"mean_sol_score": 0.43},
+                "speedup_vs_parent": 1.1,
+                "speedup_vs_baseline": 3.1,
+            },
+        ])
+        for i in range(6):
+            pb.record_usage("card_fp8_toxic", "run_x", f"task_x_{i}", f"t{i}", "hurt")
+        # Neutral outcomes should keep confidence ~1.0 (not decay to ~0.3)
+        for i in range(4):
+            pb.record_usage("card_fp8_good", "run_y", "task_y", f"t{i}", "neutral")
+        by_id = {c["card_id"]: c for c in pb.list_cards()}
+        self.assertGreaterEqual(by_id["card_fp8_good"]["confidence_score"], 0.99)
+
+        res = pb.retrieve(
+            operator_family="fp8_moe",
+            hardware_target="b300_sm103",
+            dtype="fp8_bf16",
+            bottleneck_tags=["sol_execbench", "fp8_moe", "fp8_bf16", "memory_bound"],
+            query_text="fp8_moe linear",
+            strict_dtype_match=True,
+            suppress_high_hurt=True,
+        )
+        win_ids = [c["card_id"] for c in res["winning"]]
+        self.assertIn("card_fp8_good", win_ids)
+        self.assertNotIn("card_nvfp4_win", win_ids)
+        self.assertNotIn("card_fp8_toxic", win_ids)
+        # Hardware lessons remain exempt from strict dtype gating
+        self.assertTrue(len(res["hardware_lessons"]) >= 1)
+
+    def test_search_compile_self_repair_top4_pinning_and_round_hook(self) -> None:
+        spec_file = self.root / "repair_spec.py"
+        spec_file.write_text(
+            "import torch\n"
+            "def get_workloads():\n"
+            "    return [{'case_id': 'fast_shape', 'n': 32}, {'case_id': 'slow_shape', 'n': 64}]\n"
+            "def get_robustness_workloads():\n"
+            "    return [{'case_id': 'rob1', 'n': 17}]\n"
+            "def make_inputs(case, seed=0, device='cpu'):\n"
+            "    g = torch.Generator(device='cpu').manual_seed(seed)\n"
+            "    return (torch.randn((int(case['n']),), generator=g),)\n"
+            "def golden_reference(x):\n"
+            "    return x.to(torch.float64) * 2.0\n",
+            encoding="utf-8",
+        )
+        base_code = "def kernel_forward(x):\n    return x + x\n"
+        base_file = self.root / "repair_base.py"
+        base_file.write_text(base_code, encoding="utf-8")
+        contract = TaskContract(
+            task_id="repair_task",
+            name="Compile Repair Task",
+            operator_family="elementwise",
+            hardware_target="B300_sm103",
+            dtype="bf16",
+            problem_spec_path=str(spec_file),
+            baseline_source_path=str(base_file),
+            reference_spec_path=str(spec_file),
+        )
+        run_dir = self.root / "run_repair"
+        arc = RunArchive.init_run(run_dir, "run_repair", contract, base_code, playbook_mode="off")
+
+        # 1. Verify Top-4 elite pinning + slowest-workload-first sorting when archive exceeds max_rows
+        base_sha = arc.query_readonly("SELECT source_sha256 FROM trials WHERE trial_id='baseline'")[0]["source_sha256"]
+        arc.record_execution("baseline", _make_mock_eval(base_sha, base_sha, cand_ms=1.0, base_ms=1.0), stage="baseline")
+        for i in range(1, 10):
+            code_i = f"def kernel_forward(x):\n    return x * (2.0 + {i} * 0.0)\n"
+            trec = arc.register_trial(code_i, "baseline", f"dir_{i}", f"hyp_{i}")
+            spd_ms = 0.25 if i == 1 else (0.30 if i == 2 else 0.90)
+            ev = _make_mock_eval(trec["source_sha256"], base_sha, cand_ms=spd_ms, base_ms=1.0)
+            # Give slow_shape worse speedup than fast_shape so sorting order is verifiable
+            ev["workloads"] = [
+                {"case_id": "fast_shape", "candidate_ms": 0.2, "baseline_ms": 1.0, "speedup_vs_baseline": 5.0, "max_abs_error": 0.0, "correct": True, "raw_samples": [{"cand_ms": 0.2, "base_ms": 1.0}]},
+                {"case_id": "slow_shape", "candidate_ms": 0.9, "baseline_ms": 1.0, "speedup_vs_baseline": 1.11, "max_abs_error": 0.0, "correct": True, "raw_samples": [{"cand_ms": 0.9, "base_ms": 1.0}]},
+            ]
+            arc.record_execution(trec["trial_id"], ev, stage="qualification")
+
+        summary_txt = _format_archive_summary(arc, max_rows=3, hardware_telemetry=True)
+        self.assertIn("baseline |", summary_txt)
+        self.assertIn("trial_001 |", summary_txt)
+        self.assertIn("trial_002 |", summary_txt)
+        self.assertLess(summary_txt.index("- slow_shape:"), summary_txt.index("- fast_shape:"))
+
+        # 2. Verify 1x compile/JIT self-repair + atomic hash sync + release promotion + on_round_complete
+        run_dir2 = self.root / "run_repair_live"
+        arc2 = RunArchive.init_run(run_dir2, "run_repair_live", contract, base_code, playbook_mode="off")
+        broken_code = "def kernel_forward(x):\n    return undefined_symbol_triggers_compile_err(x)\n"
+        fixed_code = "def kernel_forward(x):\n    return x * 2.0\n"
+
+        class RepairFakeLLM:
+            model = "fake-repair"
+            temperature = 0.0
+            seed = 7
+            total_calls = 0
+            total_prompt_tokens = 0
+            total_completion_tokens = 0
+
+            def complete_json(self, prompt: str, system: str = "") -> dict:
+                self.total_calls += 1
+                return {
+                    "analysis": "try vectorized mul",
+                    "expansions": [
+                        {
+                            "parent_id": "baseline",
+                            "direction": "vectorized multiply by 2",
+                            "hypothesis": "faster than add",
+                            "mechanism_tags": ["vectorized_io"],
+                            "cited_card_ids": [],
+                        }
+                    ],
+                }
+
+            def chat(self, messages: list[dict[str, str]], max_tokens: int = 8192) -> str:
+                self.total_calls += 1
+                user_msg = messages[-1]["content"]
+                if "COMPILE / JIT SELF-REPAIR REQUIRED" in user_msg:
+                    return f"```python\n{fixed_code}```"
+                return f"```python\n{broken_code}```"
+
+        def _fake_eval(**kwargs: object) -> dict:
+            cand_p = Path(str(kwargs["candidate_source_path"]))
+            base_p = Path(str(kwargs["baseline_source_path"]))
+            c_txt = cand_p.read_text(encoding="utf-8")
+            from cklab.models import sha256_text
+            b_sha = sha256_text(base_p.read_text(encoding="utf-8"))
+            c_sha = sha256_text(c_txt)
+            if kwargs.get("is_baseline_self"):
+                return _make_mock_eval(b_sha, b_sha, cand_ms=1.0, base_ms=1.0, cases=["fast_shape", "slow_shape"])
+            if "undefined_symbol_triggers_compile_err" in c_txt:
+                return {
+                    "status": "compile_or_runtime_error",
+                    "correct": False,
+                    "anti_cheat_pass": True,
+                    "robust_verdict": "UNCHECKED",
+                    "numerical_gate_verdict": "FAIL",
+                    "failure_category": "compile_or_launch",
+                    "failure_summary": "NameError: name 'undefined_symbol_triggers_compile_err' is not defined",
+                    "candidate_sha256": c_sha,
+                    "baseline_sha256": b_sha,
+                    "workloads": [],
+                }
+            return _make_mock_eval(c_sha, b_sha, cand_ms=0.4, base_ms=1.0, cases=["fast_shape", "slow_shape"])
+
+        round_events: list[dict] = []
+        res = run_search_campaign(
+            archive=arc2,
+            evaluator=_fake_eval,
+            llm=RepairFakeLLM(),
+            max_trials=1,
+            parallel_children=1,
+            compile_self_repair=True,
+            verbose=False,
+            on_round_complete=lambda r_idx, info: round_events.append({"r": r_idx, **info}),
+        )
+        self.assertEqual(res["compile_repairs_used"], 1)
+        self.assertEqual(res["compile_repairs_succeeded"], 1)
+        self.assertEqual(res["releases_count"], 1)
+        self.assertEqual(len(round_events), 1)
+        audit = audit_run_releases(arc2)
+        self.assertTrue(audit["ok"], f"Audit must pass after compile self-repair hash sync: {audit}")
+
+    def test_fsx_pool_evaluator_failover_and_active_requests_orphan_rescue(self) -> None:
+        q0 = self.root / "pool_q0"
+        q1 = self.root / "pool_q1"
+        for q in (q0, q1):
+            for sub in ("pending", "running", "done"):
+                (q / sub).mkdir(parents=True, exist_ok=True)
+
+        # Worker 0 starts DEAD (stale heartbeat), Worker 1 is ALIVE
+        dump_json(q0 / "worker_heartbeat.json", {"state": "busy", "epoch": time.time() - 400.0, "active_requests": []})
+        dump_json(
+            q1 / "worker_heartbeat.json",
+            {"state": "busy", "epoch": time.time(), "active_requests": ["req_live_busy"]},
+        )
+
+        # Plant a stuck request in dead q0/running and two requests in alive q1/running:
+        # one genuinely active (`req_live_busy`) and one genuinely orphaned (`req_orphan`).
+        dump_json(q0 / "running" / "req_from_dead.json", {"request_id": "req_from_dead"})
+        live_f = q1 / "running" / "req_live_busy.json"
+        orphan_f = q1 / "running" / "req_orphan.json"
+        dump_json(live_f, {"request_id": "req_live_busy"})
+        dump_json(orphan_f, {"request_id": "req_orphan"})
+        old_ts = time.time() - 120.0
+        import os
+        os.utime(live_f, (old_ts, old_ts))
+        os.utime(orphan_f, (old_ts, old_ts))
+
+        dead_notifications: list[int] = []
+        pool = FSxPoolEvaluator(
+            [q0, q1],
+            timeout_s=30.0,
+            poll_interval_s=0.05,
+            alive_stale_s=60.0,
+            dead_stale_s=120.0,
+            orphan_age_s=30.0,
+            relay_interval_s=0.1,
+            on_worker_dead=lambda idx, _qd: dead_notifications.append(idx),
+        )
+        try:
+            # First sweep: relay req_from_dead -> q1/pending, rescue req_orphan -> q1/pending, preserve req_live_busy!
+            pool.sweep_once()
+            self.assertEqual(dead_notifications, [0])
+            self.assertTrue((q1 / "pending" / "req_from_dead.json").exists())
+            self.assertTrue((q1 / "pending" / "req_orphan.json").exists())
+            self.assertTrue(live_f.exists(), "Active request listed in heartbeat must NEVER be rescued as orphan")
+            self.assertEqual(pool.relayed_count, 1)
+            self.assertEqual(pool.rescued_orphan_count, 1)
+
+            # Simulate q1 completing req_from_dead -> next sweep returns result back to q0/done!
+            dump_json(q1 / "done" / "req_from_dead.result.json", {"request_id": "req_from_dead", "correct": True})
+            pool.sweep_once()
+            self.assertTrue((q0 / "done" / "req_from_dead.result.json").exists())
+
+            # Wait-for-any-ready succeeds immediately with only 1 of 2 workers alive
+            ready_cli, hb = pool.wait_for_any_ready(timeout_s=5.0)
+            self.assertEqual(ready_cli.queue_dir, q1.resolve())
+            self.assertEqual(hb["state"], "busy")
+        finally:
+            pool.close()
+
+    def test_scaffold_templates_cli_run_status_playbook_tools_and_sol_adapter(self) -> None:
+        import torch
+
+        # 1. Verify all 4 scaffold templates generate valid CPU-runnable tasks
+        for tpl in VALID_TEMPLATES:
+            tdir = self.root / f"tpl_{tpl}"
+            info = init_task_scaffold(tdir, template=tpl, name=f"demo_{tpl}", trials=2)
+            self.assertTrue((tdir / "cklab.yaml").exists())
+            contract, defaults, _ = load_task_config(tdir)
+            self.assertEqual(contract.task_id, f"demo_{tpl}")
+            self.assertEqual(defaults["trials"], 2)
+            ev = evaluate_candidate(
+                task_spec_path=Path(contract.problem_spec_path),
+                baseline_source_path=Path(contract.baseline_source_path),
+                candidate_source_path=Path(contract.baseline_source_path),
+                public_entry_symbol=contract.public_entry_symbol,
+                budget=contract.budget,
+                device="cpu",
+                warmup=1,
+                iters=2,
+                run_robustness=True,
+                is_baseline_self=True,
+            )
+            self.assertTrue(ev["correct"], f"Template {tpl} baseline failed CPU eval: {ev}")
+            self.assertEqual(ev["robust_verdict"], "ROBUST")
+
+        # 2. Verify from_torch_module 10-line adapter helper
+        spec_hooks = from_torch_module(
+            lambda x: torch.relu(x) + 1.0,
+            workloads=[{"case_id": "c0", "n": 16}],
+            make_inputs=lambda case, seed=0, device="cpu": (torch.randn((case["n"],)),),
+        )
+        inp = spec_hooks["make_inputs"](spec_hooks["get_workloads"]()[0], seed=0, device="cpu")
+        g_out = spec_hooks["golden_reference"](*inp)
+        self.assertEqual(g_out.dtype, torch.float64)
+
+        # 3. End-to-end CLI: init-task -> run --dry-run -> run --device cpu -> status -> playbook-doctor & merge
+        cli_task = self.root / "cli_op"
+        pb_dir = self.root / "cli_pb"
+        self.assertEqual(
+            cli_main(["init-task", str(cli_task), "--template", "forward", "--name", "cli_rmsnorm", "--trials", "1", "--playbook-dir", str(pb_dir)]),
+            0,
+        )
+        self.assertEqual(cli_main(["run", str(cli_task), "--dry-run"]), 0)
+
+        class StubLLM:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                self.model = "stub"
+                self.temperature = 0.0
+                self.seed = 0
+                self.total_calls = 0
+                self.total_prompt_tokens = 0
+                self.total_completion_tokens = 0
+
+            def complete_json(self, prompt: str, system: str = "") -> dict:
+                self.total_calls += 1
+                return {
+                    "analysis": "fuse add and rsqrt",
+                    "expansions": [
+                        {
+                            "parent_id": "baseline",
+                            "direction": "fused float32 rmsnorm",
+                            "hypothesis": "single pass",
+                            "mechanism_tags": ["single_pass_fusion"],
+                            "cited_card_ids": [],
+                        }
+                    ],
+                }
+
+            def chat(self, messages: list[dict[str, str]], max_tokens: int = 8192) -> str:
+                self.total_calls += 1
+                return (
+                    "```python\n"
+                    "import torch\n"
+                    "def kernel_forward(x, residual, weight):\n"
+                    "    h = (x + residual).float()\n"
+                    "    inv = torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + 1e-6)\n"
+                    "    return (h * inv).to(x.dtype) * weight\n"
+                    "```\n"
+                )
+
+        run_dir = cli_task / "runs" / "cli_rmsnorm_run"
+        with mock.patch("cklab.cli.LLMClient", StubLLM):
+            rc = cli_main([
+                "run", str(cli_task),
+                "--device", "cpu",
+                "--trials", "1",
+                "--parallel", "1",
+                "--warmup", "1",
+                "--iters", "2",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue((run_dir / "monitor.html").exists())
+        self.assertEqual(cli_main(["status", str(run_dir)]), 0)
+        self.assertEqual(cli_main(["status", str(run_dir), "--json"]), 0)
+        self.assertEqual(cli_main(["playbook-doctor", "--playbook-dir", str(pb_dir)]), 0)
+        pb_dst = self.root / "cli_pb_merged"
+        self.assertEqual(cli_main(["playbook-merge", "--playbook-dir", str(pb_dst), "--from", str(pb_dir)]), 0)
+
+        # 4. SOL-ExecBench thin adapter checks
+        sol_raw = {
+            "name": "test_sol",
+            "spec": {
+                "target_hardware": ["B300"],
+                "compile_options": {"cuda_cflags": ["-O3", "-gencode=arch=compute_100f,code=sm_100f"]},
+            },
+        }
+        sol_b200 = sanitize_b200_solution(sol_raw)
+        self.assertEqual(sol_b200["spec"]["target_hardware"], ["B200"])
+        self.assertIn("-gencode=arch=compute_100a,code=sm_100a", sol_b200["spec"]["compile_options"]["cuda_cflags"])
+        self.assertAlmostEqual(compute_sol_score(1.0, 1.0, 0.5), 0.5, places=5)
+        self.assertAlmostEqual(compute_sol_score(0.5, 1.0, 0.5), 1.0, places=5)
+        self.assertAlmostEqual(compute_sol_score(0.75, 1.0, 0.5), 0.75, places=5)
 
 if __name__ == "__main__":
     unittest.main()

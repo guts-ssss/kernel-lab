@@ -287,45 +287,53 @@ def build_cklab_run_graph(
             v_status = "pending"
 
         t_ref = by_trial.get(tid, {})
-        nodes.append(
-            {
-                "id": vid,
-                "kind": "version",
-                "status": v_status,
-                "lane": "release_chain",
-                "step": step_idx,
-                "title": f"Sealed Release · {str(r.get('mechanism_summary') or vid)[:68]}",
-                "direction": str(r.get("mechanism_summary") or ""),
-                "hypothesis": f"Sealed from {tid}, verified via release_checker & fresh-process public entry.",
-                "source_parent": tid,
-                "release_comparison_parent": rel_parent,
-                "fixed_baseline": "baseline",
-                "is_best": tid == best_trial_id,
-                "on_best_path": True,
-                "is_stepping_stone": False,
-                "is_active": vid == active_id,
-                "mechanism_tags": ["sealed_release", st],
-                "cited_card_ids": json.loads(t_ref.get("cited_card_ids_json") or "[]"),
-                "donor_ids": [],
-                "metrics": {
-                    "speedup_vs_baseline": round(float(r["speedup_vs_baseline"]), 4) if r.get("speedup_vs_baseline") is not None else None,
-                    "speedup_vs_release_parent": round(float(r["speedup_vs_release_parent"]), 4) if r.get("speedup_vs_release_parent") is not None else None,
-                    "median_ms": round(float(t_ref["median_latency_ms"]), 4) if t_ref.get("median_latency_ms") is not None else None,
-                    "peak_mb": round(float(t_ref["peak_memory_mb"]), 1) if t_ref.get("peak_memory_mb") is not None else None,
-                    "max_abs_error": t_ref.get("max_abs_error"),
-                    "max_abs_mean_drift": t_ref.get("max_abs_mean_drift"),
-                    "correct": 1 if not inv else 0,
-                    "robust": t_ref.get("robust_verdict") or "ROBUST",
-                    "anti_cheat": 1,
-                    "numerical_gate": t_ref.get("numerical_gate_verdict") or "PASS",
-                },
-                "failure_category": "invalidated" if inv else None,
-                "failure_summary": r.get("invalidation_reason"),
-                "source_sha256": str(r.get("sealed_source_sha256") or "")[:16],
-                "exec_id": r.get("exec_id"),
-                "workloads": w_by_exec.get(r.get("exec_id") or "", []),
-            }
-        )
+        v_node: dict[str, Any] = {
+            "id": vid,
+            "kind": "version",
+            "status": v_status,
+            "lane": "release_chain",
+            "step": step_idx,
+            "title": f"Sealed Release · {str(r.get('mechanism_summary') or vid)[:68]}",
+            "direction": str(r.get("mechanism_summary") or ""),
+            "hypothesis": f"Sealed from {tid}, verified via release_checker & fresh-process public entry.",
+            "source_parent": tid,
+            "release_comparison_parent": rel_parent,
+            "fixed_baseline": "baseline",
+            "is_best": tid == best_trial_id,
+            "on_best_path": True,
+            "is_stepping_stone": False,
+            "is_active": vid == active_id,
+            "mechanism_tags": ["sealed_release", st],
+            "cited_card_ids": json.loads(t_ref.get("cited_card_ids_json") or "[]"),
+            "donor_ids": [],
+            "metrics": {
+                "speedup_vs_baseline": round(float(r["speedup_vs_baseline"]), 4) if r.get("speedup_vs_baseline") is not None else None,
+                "speedup_vs_release_parent": round(float(r["speedup_vs_release_parent"]), 4) if r.get("speedup_vs_release_parent") is not None else None,
+                "median_ms": round(float(t_ref["median_latency_ms"]), 4) if t_ref.get("median_latency_ms") is not None else None,
+                "peak_mb": round(float(t_ref["peak_memory_mb"]), 1) if t_ref.get("peak_memory_mb") is not None else None,
+                "max_abs_error": t_ref.get("max_abs_error"),
+                "max_abs_mean_drift": t_ref.get("max_abs_mean_drift"),
+                "correct": 1 if not inv else 0,
+                "robust": t_ref.get("robust_verdict") or "ROBUST",
+                "anti_cheat": 1,
+                "numerical_gate": t_ref.get("numerical_gate_verdict") or "PASS",
+            },
+            "failure_category": "invalidated" if inv else None,
+            "failure_summary": r.get("invalidation_reason"),
+            "source_sha256": str(r.get("sealed_source_sha256") or "")[:16],
+            "exec_id": r.get("exec_id"),
+            "workloads": w_by_exec.get(r.get("exec_id") or "", []),
+        }
+        if include_sources:
+            sealed_path = r.get("sealed_source_path")
+            v_src = _safe_read_text(Path(sealed_path)) if sealed_path else src_cache.get(tid, "")
+            if v_src:
+                src_cache[vid] = v_src
+                v_node["source_code"] = v_src
+                parent_src = src_cache.get(rel_parent)
+                if parent_src:
+                    v_node["diff_from_parent"] = _compute_unified_diff(parent_src, v_src, rel_parent, vid)
+        nodes.append(v_node)
         step_idx += 1
         edges.append(
             {

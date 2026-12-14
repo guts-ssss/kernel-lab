@@ -1147,12 +1147,14 @@ def _evaluate_candidate_impl(
     peak_base_mb = None
     if all_correct and workload_results and all(w["speedup_vs_baseline"] for w in workload_results):
         spds = [float(w["speedup_vs_baseline"]) for w in workload_results]
-        geomean_vs_base = math.exp(sum(math.log(x) for x in spds) / len(spds))
+        geomean_vs_base = 1.0 if is_baseline_self else math.exp(sum(math.log(x) for x in spds) / len(spds))
         med_cand_ms = statistics.median(float(w["candidate_ms"]) for w in workload_results)
         med_base_ms = statistics.median(float(w["baseline_ms"]) for w in workload_results)
         peak_cand_mb = max(float(w["candidate_peak_mb"] or 0.0) for w in workload_results)
         peak_base_mb = max(float(w["baseline_peak_mb"] or 0.0) for w in workload_results)
-        if geomean_vs_rel is None:
+        if is_baseline_self:
+            geomean_vs_rel = 1.0
+        elif geomean_vs_rel is None:
             geomean_vs_rel = geomean_vs_base
 
     num_verdict = "PASS" if (all_correct and robust_verdict != "NOT_ROBUST") else "FAIL"

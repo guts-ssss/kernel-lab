@@ -23,7 +23,7 @@ from .hardware_model import resolve_hardware_profile
 from .llm import LLMClient, extract_python_code
 from .models import TaskContract, utc_now
 from .playbook import TrajectoryPlaybook, infer_mechanism_tags
-from .release_checker import promote_trial_to_release
+from .release_checker import EntryProbeCallable, promote_trial_to_release
 from .verifier import static_anti_cheat_check
 
 EvalCallable = Callable[..., dict[str, Any]]
@@ -620,6 +620,7 @@ def run_search_campaign(
     strict_dtype_match: bool = True,
     suppress_high_hurt: bool = True,
     on_round_complete: Callable[[int, dict[str, Any]], None] | None = None,
+    entry_probe: EntryProbeCallable | None = None,
 ) -> dict[str, Any]:
     """Run or warm-resume a kernel optimization campaign until max_trials is reached."""
     if gate_profile not in ("strict", "naive"):
@@ -632,6 +633,14 @@ def run_search_campaign(
     # Single-chain greedy enforces parallel=1 and no code-tree branching
     effective_parallel = 1 if controller_type == "greedy" else max(1, int(parallel_children))
     effective_auto_promote = bool(auto_promote and gate_profile == "strict")
+    effective_entry_probe = entry_probe
+    if effective_entry_probe is None:
+        probe_fn = getattr(evaluator, "probe_entry", None)
+        if not callable(probe_fn):
+            eval_owner = getattr(evaluator, "__self__", None)
+            probe_fn = getattr(eval_owner, "probe_entry", None)
+        if callable(probe_fn):
+            effective_entry_probe = probe_fn
 
     contract = archive.load_contract()
     meta = archive.get_run_meta()
@@ -1083,6 +1092,7 @@ def run_search_campaign(
                     trial_id=tid,
                     mechanism_summary=f"{exp['direction']} | {exp['hypothesis']}",
                     exec_id=ev["exec_id"],
+                    entry_probe=effective_entry_probe,
                 )
                 if promo.get("promoted") and verbose:
                     print(

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import MetricBudget, dump_json, load_json, utc_now
+from .release_checker import verify_fresh_public_entry_local
 from .verifier import evaluate_candidate
 
 _STOP = False
@@ -62,6 +63,19 @@ def run_single_eval_request(
         except Exception:
             pass
     req = load_json(req_path)
+    if str(req.get("request_type") or "evaluate") == "probe_entry":
+        probe_res = verify_fresh_public_entry_local(
+            entry_pointer_path=Path(req["entry_pointer_path"]),
+            expected_source_path=Path(req["expected_source_path"]),
+            expected_sha256=str(req["expected_sha256"]),
+            public_entry_symbol=str(req.get("public_entry_symbol", "kernel_forward")),
+            timeout_s=float(req.get("probe_timeout_s", 180.0)),
+        )
+        probe_res["probe_mode"] = f"remote_worker:{probe_res.get('probe_mode', 'local_direct')}"
+        probe_res["request_id"] = req.get("request_id")
+        probe_res["worker_host"] = socket.gethostname()
+        dump_json(out_path, probe_res)
+        return 0
     budget = MetricBudget.from_dict(req.get("budget") or {})
     effective_lock_during_compile = bool(req.get("lock_during_compile", lock_during_compile))
     result = evaluate_candidate(
@@ -81,6 +95,7 @@ def run_single_eval_request(
         gate_profile=str(req.get("gate_profile", "strict")),
         gpu_lock_path=gpu_lock_path,
         lock_during_compile=effective_lock_during_compile,
+        timing_mode=str(req.get("timing_mode", "event")),
     )
     result["request_id"] = req.get("request_id")
     result["worker_host"] = socket.gethostname()
@@ -199,12 +214,18 @@ def run_worker_daemon(
         ]
         if lock_during_compile:
             cmd.append("--lock-during-compile")
+        sub_env = os.environ.copy()
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        existing_pp = sub_env.get("PYTHONPATH", "")
+        if pkg_root not in existing_pp.split(os.pathsep):
+            sub_env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 timeout=per_request_timeout_s,
+                env=sub_env,
             )
             if proc.returncode != 0 or not out_path.exists():
                 dump_json(

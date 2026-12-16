@@ -1396,5 +1396,391 @@ class TestCKLab(unittest.TestCase):
         final_html = (run_dir / "monitor.html").read_text(encoding="utf-8")
         self.assertIn("const AUTO_RELOAD_S = 0;", final_html)
 
+    def test_adaptive_l2_flush_timing_metadata_and_custom_cmp_inputs(self) -> None:
+        from types import SimpleNamespace
+
+        from cklab.verifier import _recommended_l2_flush_bytes
+
+        # L2 flush sizing: >=2x hardware L2 rounded to 64 MiB; 64 MiB floor on CPU.
+        self.assertGreaterEqual(_recommended_l2_flush_bytes("cpu"), 64 * 1024 * 1024)
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(L2_cache_size=126 * 1024 * 1024),
+            ),
+        ):
+            self.assertEqual(_recommended_l2_flush_bytes("cuda"), 256 * 1024 * 1024)
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch(
+                "torch.cuda.get_device_properties",
+                return_value=SimpleNamespace(L2_cache_size=40 * 1024 * 1024),
+            ),
+        ):
+            self.assertEqual(_recommended_l2_flush_bytes("cuda"), 128 * 1024 * 1024)
+
+        spec_new = self.root / "spec_with_inputs_cmp.py"
+        spec_new.write_text(
+            "import torch\n"
+            "CORRECTNESS_REPLICATES = 1\n"
+            "def get_workloads():\n"
+            "    return [{'case_id': 'c0', 'N': 16}]\n"
+            "def get_robustness_workloads():\n"
+            "    return [{'case_id': 'r0', 'N': 8}]\n"
+            "def make_inputs(case, seed=0, device='cpu'):\n"
+            "    g = torch.Generator(device='cpu').manual_seed(seed)\n"
+            "    return {'x': torch.randn(case['N'], generator=g, dtype=torch.float32, device=device)}\n"
+            "def golden_reference(x):\n"
+            "    return x * 2.0\n"
+            "def compare_outputs(c, g, r, *, case, atol, rtol, inputs=None):\n"
+            "    assert inputs is not None and 'x' in inputs\n"
+            "    ok = bool(torch.allclose(c, inputs['x'] * 2.0, atol=atol, rtol=rtol))\n"
+            "    return {'shape_dtype_ok': True, 'finite_ok': True, 'within_tol': ok, "
+            "'max_tol_excess': 0.0 if ok else 1.0, 'max_abs_error': 0.0, 'max_rel_error': 0.0, "
+            "'rms_error': 0.0, 'signed_mean_drift': 0.0, 'reason': 'ok' if ok else 'bad'}\n",
+            encoding="utf-8",
+        )
+        cand_path = self.root / "cand_ok.py"
+        cand_path.write_text("def kernel_forward(x):\n    return x * 2.0\n", encoding="utf-8")
+
+        res = evaluate_candidate(
+            task_spec_path=spec_new,
+            baseline_source_path=cand_path,
+            candidate_source_path=cand_path,
+            device="cpu",
+            warmup=1,
+            iters=3,
+            run_robustness=True,
+            timing_mode="event",
+        )
+        self.assertTrue(res["correct"], res)
+        self.assertEqual(res["robust_verdict"], "ROBUST")
+        self.assertIsNotNone(res.get("aggregate_speedup_vs_baseline"))
+        self.assertIsNotNone(res.get("sum_latency_ms"))
+        self.assertEqual(res.get("timing_mode"), "cpu_perf_counter")
+        self.assertEqual(res.get("l2_flush_mib"), 0.0)
+        self.assertEqual(res["workloads"][0].get("timing_mode"), "cpu_perf_counter")
+        self.assertEqual(res["workloads"][0].get("l2_flush_mib"), 0.0)
+
+        # Legacy compare_outputs signature without `inputs` remains supported.
+        spec_old = self.root / "spec_old_cmp.py"
+        spec_old.write_text(
+            "import torch\n"
+            "CORRECTNESS_REPLICATES = 1\n"
+            "def get_workloads():\n"
+            "    return [{'case_id': 'c0', 'N': 16}]\n"
+            "def get_robustness_workloads():\n"
+            "    return [{'case_id': 'r0', 'N': 8}]\n"
+            "def make_inputs(case, seed=0, device='cpu'):\n"
+            "    g = torch.Generator(device='cpu').manual_seed(seed)\n"
+            "    return {'x': torch.randn(case['N'], generator=g, dtype=torch.float32, device=device)}\n"
+            "def golden_reference(x):\n"
+            "    return x * 2.0\n"
+            "def compare_outputs(c, g, r, *, case, atol, rtol):\n"
+            "    ok = bool(torch.allclose(c, g, atol=atol, rtol=rtol))\n"
+            "    return {'shape_dtype_ok': True, 'finite_ok': True, 'within_tol': ok, "
+            "'max_tol_excess': 0.0 if ok else 1.0, 'max_abs_error': 1e-6, 'max_rel_error': 1e-6, "
+            "'rms_error': 0.0, 'signed_mean_drift': 0.0, 'reason': 'ok' if ok else 'bad'}\n",
+            encoding="utf-8",
+        )
+        res_old = evaluate_candidate(
+            task_spec_path=spec_old,
+            baseline_source_path=cand_path,
+            candidate_source_path=cand_path,
+            device="cpu",
+            warmup=1,
+            iters=2,
+            run_robustness=True,
+        )
+        self.assertTrue(res_old["correct"], res_old)
+
+        # Unsupported modes fail loudly instead of silently changing measurement semantics.
+        with self.assertRaises(ValueError):
+            evaluate_candidate(
+                task_spec_path=spec_new,
+                baseline_source_path=cand_path,
+                candidate_source_path=cand_path,
+                device="cpu",
+                warmup=1,
+                iters=1,
+                timing_mode="device_auto",
+            )
+
+    def test_remote_probe_entry_roundtrip_fail_closed_and_pythonpath(self) -> None:
+        import os
+
+        qdir = self.root / "q_probe"
+        worker_thread = threading.Thread(
+            target=run_worker_daemon,
+            kwargs={
+                "queue_dir": qdir,
+                "device": "cpu",
+                "poll_interval_s": 0.05,
+                "idle_timeout_s": 30.0,
+                "per_request_timeout_s": 60.0,
+                "prelock_workers": 1,
+                "gpu_lock_path": self.root / "probe.lock",
+            },
+            daemon=True,
+        )
+        worker_thread.start()
+        qeval = FSxQueueEvaluator(qdir, timeout_s=60.0, poll_interval_s=0.05)
+        try:
+            qeval.wait_for_worker_ready(timeout_s=15.0)
+
+            # 1. Remote fresh-process probe + promotion + audit, with PYTHONPATH cleared
+            #    so worker subprocess PYTHONPATH propagation is actually exercised.
+            t1 = self.archive.register_trial(
+                code="def kernel_forward(x):\n    return x * 2.0\n",
+                source_parent_id="baseline",
+                direction="remote probe candidate",
+                hypothesis="valid public entry",
+            )
+            self.archive.record_execution(
+                t1["trial_id"],
+                _make_mock_eval(t1["source_sha256"], self.base_sha, cand_ms=0.5, base_ms=1.0),
+                stage="qualification",
+            )
+            with mock.patch.dict(os.environ, {"PYTHONPATH": ""}, clear=False):
+                promo = promote_trial_to_release(
+                    self.archive,
+                    t1["trial_id"],
+                    "remote worker verified",
+                    entry_probe=qeval.probe_entry,
+                )
+            self.assertTrue(promo["promoted"], promo)
+            self.assertEqual(promo["version_id"], "version_001")
+            receipt = json.loads(Path(promo["activation_receipt_path"]).read_text(encoding="utf-8"))
+            self.assertTrue(str(receipt["entry_check"].get("probe_mode", "")).startswith("remote_worker:"))
+            self.assertTrue(receipt["entry_check"].get("worker_host"))
+            with mock.patch.dict(os.environ, {"PYTHONPATH": ""}, clear=False):
+                audit = audit_run_releases(self.archive, entry_probe=qeval.probe_entry)
+            self.assertTrue(audit["ok"], audit)
+
+            # 2. Worker evaluate path carries timing_mode through the queue payload.
+            spec_cpu = self.root / "spec_worker_cpu.py"
+            spec_cpu.write_text(
+                "import torch\n"
+                "CORRECTNESS_REPLICATES = 1\n"
+                "def get_workloads():\n"
+                "    return [{'case_id': 'c0', 'N': 16}]\n"
+                "def get_robustness_workloads():\n"
+                "    return [{'case_id': 'r0', 'N': 8}]\n"
+                "def make_inputs(case, seed=0, device='cpu'):\n"
+                "    g = torch.Generator(device='cpu').manual_seed(seed)\n"
+                "    return {'x': torch.randn(case['N'], generator=g, dtype=torch.float32, device=device)}\n"
+                "def golden_reference(x):\n"
+                "    return x * 2.0\n",
+                encoding="utf-8",
+            )
+            ev = qeval.evaluate(
+                task_spec_path=spec_cpu,
+                baseline_source_path=Path(t1["source_path"]),
+                candidate_source_path=Path(t1["source_path"]),
+                public_entry_symbol="kernel_forward",
+                budget=self.contract.budget,
+                warmup=1,
+                iters=2,
+                run_robustness=True,
+                timing_mode="event",
+            )
+            self.assertEqual(ev.get("status"), "ok", ev)
+            self.assertEqual(ev.get("timing_mode"), "cpu_perf_counter")
+            self.assertEqual(ev.get("l2_flush_mib"), 0.0)
+            self.assertTrue(ev.get("request_id"))
+
+            # 3. A remote probe returning a non-dict must fail closed (no local fallback).
+            t2 = self.archive.register_trial(
+                code="def kernel_forward(x):\n    return x + x\n",
+                source_parent_id=t1["trial_id"],
+                direction="probe returns non-dict",
+                hypothesis="must roll back",
+            )
+            self.archive.record_execution(
+                t2["trial_id"],
+                _make_mock_eval(t2["source_sha256"], self.base_sha, cand_ms=0.4, base_ms=1.0),
+                stage="qualification",
+            )
+            promo2 = promote_trial_to_release(
+                self.archive,
+                t2["trial_id"],
+                "bad probe",
+                entry_probe=lambda *args, **kwargs: None,
+            )
+            self.assertFalse(promo2["promoted"])
+            self.assertEqual(promo2["stage"], "activation_failed_rolled_back")
+            self.assertIn("remote_entry_probe_invalid_result", str(promo2.get("entry_check")))
+            active = json.loads(self.archive.default_entry_path.read_text(encoding="utf-8"))
+            self.assertEqual(active["active_version_id"], "version_001")
+
+            # 4. A real broken import is caught by the remote worker's fresh-process probe.
+            t3 = self.archive.register_trial(
+                code=(
+                    "import nonexistent_module_cklab_probe_test\n"
+                    "def kernel_forward(x):\n    return x\n"
+                ),
+                source_parent_id=t1["trial_id"],
+                direction="broken import",
+                hypothesis="must roll back",
+            )
+            self.archive.record_execution(
+                t3["trial_id"],
+                _make_mock_eval(t3["source_sha256"], self.base_sha, cand_ms=0.3, base_ms=1.0),
+                stage="qualification",
+            )
+            promo3 = promote_trial_to_release(
+                self.archive,
+                t3["trial_id"],
+                "broken import",
+                entry_probe=qeval.probe_entry,
+            )
+            self.assertFalse(promo3["promoted"])
+            self.assertEqual(promo3["stage"], "activation_failed_rolled_back")
+            active3 = json.loads(self.archive.default_entry_path.read_text(encoding="utf-8"))
+            self.assertEqual(active3["active_version_id"], "version_001")
+        finally:
+            qeval.signal_stop()
+            worker_thread.join(timeout=10.0)
+
+    def test_release_parent_race_uses_conservative_current_release_ratio(self) -> None:
+        # Promote version_001 at 1.5x vs baseline.
+        t1 = self.archive.register_trial(
+            code="def kernel_forward(x):\n    return x * 2.0\n",
+            source_parent_id="baseline",
+            direction="parent release",
+            hypothesis="1.5x vs baseline",
+        )
+        self.archive.record_execution(
+            t1["trial_id"],
+            _make_mock_eval(t1["source_sha256"], self.base_sha, cand_ms=2.0 / 3.0, base_ms=1.0),
+            stage="qualification",
+        )
+        promo1 = promote_trial_to_release(self.archive, t1["trial_id"], "parent 1.5x")
+        self.assertTrue(promo1["promoted"], promo1)
+
+        # Candidate is 1.57x vs baseline (~1.047x vs current active release) even though
+        # its direct comparison against an older parent reported 1.12x.
+        t2 = self.archive.register_trial(
+            code="def kernel_forward(x):\n    return x + x\n",
+            source_parent_id=t1["trial_id"],
+            direction="stale parent candidate",
+            hypothesis="direct ratio is stale",
+        )
+        self.archive.record_execution(
+            t2["trial_id"],
+            _make_mock_eval(
+                t2["source_sha256"],
+                self.base_sha,
+                cand_ms=0.637,
+                base_ms=1.0,
+                speedup_vs_rel=1.12,
+            ),
+            stage="qualification",
+        )
+        chk = check_candidate_for_release(self.archive, t2["trial_id"])
+        self.assertFalse(chk["ok"])
+        self.assertLess(chk["speedup_vs_release_parent"], 1.05)
+        self.assertTrue(any(r.startswith("meaningful_gain_not_met") for r in chk["reasons"]))
+
+    def test_cuobjdump_parser_extension_discovery_and_multifloat_playbook(self) -> None:
+        import types
+
+        from cklab.verifier import _find_extension_so_paths, _parse_cuobjdump_res_usage
+
+        sample = (
+            "Resource usage:\n"
+            " Function _Z13select_kernelILb1ELi64EEvPKvPvPiii:\n"
+            "  REG:168 STACK:256 SHARED:16512 LOCAL:128 CONSTANT[0]:384\n"
+            " Function _Z12staged_smem_kPKvPvPiii:\n"
+            "  REG:48 STACK:0 SHARED:2048 LOCAL:0 CONSTANT[0]:356\n"
+        )
+        parsed = _parse_cuobjdump_res_usage(sample)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["n_regs"], 168)
+        self.assertEqual(parsed[0]["n_spills"], 384)
+        self.assertEqual(parsed[0]["shared_bytes"], 16512)
+        self.assertEqual(parsed[0]["backend"], "cuda_cpp")
+        self.assertEqual(parsed[1]["n_regs"], 48)
+        self.assertEqual(parsed[1]["n_spills"], 0)
+
+        user_so = self.root / "torch_extensions" / "user_ext.so"
+        conda_user_so = self.root / "site-packages" / "user_pkg" / "ext.so"
+        torch_so = self.root / "site-packages" / "torch" / "_C.so"
+        stdlib_so = self.root / "lib" / "python3.12" / "lib-dynload" / "_math.so"
+        for p in (user_so, conda_user_so, torch_so, stdlib_so):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"fake-so")
+
+        ext_mod = types.ModuleType("user_ext")
+        ext_mod.__file__ = str(user_so)
+        conda_mod = types.ModuleType("conda_user_ext")
+        conda_mod.__file__ = str(conda_user_so)
+        torch_mod = types.ModuleType("torch_fake")
+        torch_mod.__file__ = str(torch_so)
+        stdlib_mod = types.ModuleType("math_fake")
+        stdlib_mod.__file__ = str(stdlib_so)
+        cand_mod = types.ModuleType("cand")
+        cand_mod.ext = ext_mod
+        cand_mod.conda_ext = conda_mod
+        cand_mod.torch_c = torch_mod
+        cand_mod.math_c = stdlib_mod
+        found = {p.resolve() for p in _find_extension_so_paths(cand_mod)}
+        self.assertIn(user_so.resolve(), found)
+        self.assertIn(conda_user_so.resolve(), found)
+        self.assertNotIn(torch_so.resolve(), found)
+        self.assertNotIn(stdlib_so.resolve(), found)
+
+        pb = TrajectoryPlaybook(self.root / "pb_multifloat")
+        pb.add_cards(
+            [
+                {
+                    "card_id": "card_fp16_row",
+                    "card_type": "winning_transition",
+                    "title": "FP16 single-pass row reduction",
+                    "source_run_id": "r1",
+                    "source_task_id": "t_fp16",
+                    "source_trial_id": "trial_001",
+                    "operator_family": "norm_activation",
+                    "hardware_target": "b300_sm103",
+                    "dtype": "fp16",
+                    "bottleneck_tags": ["memory_bound", "reduction"],
+                    "mechanism_tags": ["triton_jit"],
+                    "bottleneck_signature": "row reduction",
+                    "actionable_pattern": "single-pass register reduction",
+                    "speedup_vs_parent": 1.5,
+                    "speedup_vs_baseline": 2.0,
+                },
+                {
+                    "card_id": "card_fp8_other",
+                    "card_type": "winning_transition",
+                    "title": "FP8 quantized GEMM",
+                    "source_run_id": "r2",
+                    "source_task_id": "t_fp8",
+                    "source_trial_id": "trial_001",
+                    "operator_family": "norm_activation",
+                    "hardware_target": "b300_sm103",
+                    "dtype": "fp8_bf16",
+                    "bottleneck_tags": ["memory_bound", "reduction"],
+                    "mechanism_tags": ["triton_jit"],
+                    "bottleneck_signature": "fp8",
+                    "actionable_pattern": "fp8",
+                    "speedup_vs_parent": 1.5,
+                    "speedup_vs_baseline": 2.0,
+                },
+            ]
+        )
+        ret = pb.retrieve(
+            operator_family="norm_activation",
+            hardware_target="b300_sm103",
+            dtype="fp16_fp32",
+            bottleneck_tags=["memory_bound", "reduction"],
+            query_text="row reduction",
+            strict_dtype_match=True,
+        )
+        winning_ids = [c["card_id"] for c in ret["winning"]]
+        self.assertIn("card_fp16_row", winning_ids)
+        self.assertNotIn("card_fp8_other", winning_ids)
+
 if __name__ == "__main__":
     unittest.main()

@@ -333,6 +333,7 @@ class FSxQueueEvaluator:
         release_parent_source_path: Path | None = None,
         gate_profile: str = "strict",
         lock_during_compile: bool | None = None,
+        timing_mode: str = "event",
     ) -> dict[str, Any]:
         req_id = f"req_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
         payload = {
@@ -348,6 +349,7 @@ class FSxQueueEvaluator:
             "is_baseline_self": is_baseline_self,
             "release_parent_source_path": str(Path(release_parent_source_path).resolve()) if release_parent_source_path else None,
             "gate_profile": gate_profile,
+            "timing_mode": timing_mode,
             "submitted_at": utc_now(),
         }
         if lock_during_compile is not None:
@@ -367,6 +369,42 @@ class FSxQueueEvaluator:
                     pass
             time.sleep(self.poll_interval_s)
         raise TimeoutError(f"Evaluation request {req_id} timed out after {self.timeout_s}s")
+
+    def probe_entry(
+        self,
+        entry_pointer_path: Path,
+        expected_source_path: Path,
+        expected_sha256: str,
+        public_entry_symbol: str,
+        probe_timeout_s: float = 180.0,
+    ) -> dict[str, Any]:
+        """Run fresh-process public-entry verification on the remote GPU worker."""
+        req_id = f"probe_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+        payload = {
+            "request_type": "probe_entry",
+            "request_id": req_id,
+            "entry_pointer_path": str(Path(entry_pointer_path).resolve()),
+            "expected_source_path": str(Path(expected_source_path).resolve()),
+            "expected_sha256": expected_sha256,
+            "public_entry_symbol": public_entry_symbol,
+            "probe_timeout_s": float(probe_timeout_s),
+            "submitted_at": utc_now(),
+        }
+        tmp_req = self.pending_dir / f".{req_id}.json.tmp"
+        final_req = self.pending_dir / f"{req_id}.json"
+        tmp_req.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_req, final_req)
+
+        res_path = self.done_dir / f"{req_id}.result.json"
+        deadline = time.time() + min(self.timeout_s, max(60.0, float(probe_timeout_s) + 30.0))
+        while time.time() < deadline:
+            if res_path.exists():
+                try:
+                    return load_json(res_path)
+                except json.JSONDecodeError:
+                    pass
+            time.sleep(self.poll_interval_s)
+        raise TimeoutError(f"Entry probe request {req_id} timed out")
 
 
 class FSxPoolEvaluator:
@@ -582,6 +620,29 @@ class FSxPoolEvaluator:
         idx, cli = self._pick_client(deadline)
         try:
             return cli.evaluate(**kwargs)
+        finally:
+            with self._lock:
+                self._in_flight[idx] = max(0, self._in_flight[idx] - 1)
+
+    def probe_entry(
+        self,
+        entry_pointer_path: Path,
+        expected_source_path: Path,
+        expected_sha256: str,
+        public_entry_symbol: str,
+        probe_timeout_s: float = 180.0,
+    ) -> dict[str, Any]:
+        self.start_supervisor()
+        deadline = time.time() + self.timeout_s
+        idx, cli = self._pick_client(deadline)
+        try:
+            return cli.probe_entry(
+                entry_pointer_path=entry_pointer_path,
+                expected_source_path=expected_source_path,
+                expected_sha256=expected_sha256,
+                public_entry_symbol=public_entry_symbol,
+                probe_timeout_s=probe_timeout_s,
+            )
         finally:
             with self._lock:
                 self._in_flight[idx] = max(0, self._in_flight[idx] - 1)

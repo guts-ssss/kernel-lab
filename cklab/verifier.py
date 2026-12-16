@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import inspect
 import math
 import statistics
 import subprocess
@@ -308,6 +309,25 @@ def _flush_l2(l2_buf: Any) -> None:
         l2_buf.zero_()
 
 
+def _recommended_l2_flush_bytes(device: str) -> int:
+    """Return an L2 flush buffer >= 2x hardware L2 (64 MiB floor, 256 MiB CUDA fallback)."""
+    import torch
+
+    min_bytes = 64 * 1024 * 1024
+    if not (device.startswith("cuda") and torch.cuda.is_available()):
+        return min_bytes
+    try:
+        props = torch.cuda.get_device_properties(0)
+        l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+        if l2_bytes > 0:
+            target = max(min_bytes, l2_bytes * 2)
+            gran = 64 * 1024 * 1024
+            return ((target + gran - 1) // gran) * gran
+    except Exception:
+        pass
+    return 256 * 1024 * 1024
+
+
 def _query_sm_clock_mhz() -> int | None:
     """Read current GPU SM clock in MHz via nvidia-smi (non-intrusive; None if unavailable)."""
     try:
@@ -325,8 +345,106 @@ def _query_sm_clock_mhz() -> int | None:
         return None
 
 
+def _parse_cuobjdump_res_usage(text: str) -> list[dict[str, Any]]:
+    """Parse `cuobjdump -res-usage` stdout into per-kernel resource-usage dicts."""
+    import re
+
+    kernels: list[dict[str, Any]] = []
+    cur_name: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        m_fn = re.match(r"^Function\s+([^:]+):$", line)
+        if m_fn:
+            cur_name = m_fn.group(1).strip()
+            continue
+        if cur_name and "REG:" in line:
+            m_reg = re.search(r"\bREG:(\d+)\b", line)
+            m_stack = re.search(r"\bSTACK:(\d+)\b", line)
+            m_shared = re.search(r"\bSHARED:(\d+)\b", line)
+            m_local = re.search(r"\bLOCAL:(\d+)\b", line)
+            n_regs = int(m_reg.group(1)) if m_reg else None
+            stack_b = int(m_stack.group(1)) if m_stack else 0
+            local_b = int(m_local.group(1)) if m_local else 0
+            shared_b = int(m_shared.group(1)) if m_shared else None
+            # stack + local bytes is a spill-pressure proxy (explicit local arrays also count).
+            spill_bytes = stack_b + local_b
+            kernels.append(
+                {
+                    "name": cur_name[:80],
+                    "backend": "cuda_cpp",
+                    "n_regs": n_regs,
+                    "n_spills": spill_bytes,
+                    "shared_bytes": shared_b,
+                    "stack_bytes": stack_b,
+                    "local_bytes": local_b,
+                    "num_warps": None,
+                    "num_stages": None,
+                }
+            )
+            cur_name = None
+    return kernels
+
+
+def _find_extension_so_paths(cand_mod: Any) -> list[Path]:
+    """Discover compiled user `.so` files (load_inline/load) bound in `cand_mod`."""
+    import types
+
+    so_paths: list[Path] = []
+    seen: set[str] = set()
+    visited_ids: set[int] = set()
+
+    def _scan_obj(obj: Any, depth: int = 0) -> None:
+        if obj is None or depth > 2:
+            return
+        oid = id(obj)
+        if oid in visited_ids:
+            return
+        visited_ids.add(oid)
+        if isinstance(obj, types.ModuleType):
+            fpath = getattr(obj, "__file__", None)
+            if isinstance(fpath, str) and fpath.endswith(".so"):
+                low = fpath.lower()
+                # Skip torch/numpy/triton and stdlib C extensions, but keep user extensions
+                # even when installed under a venv/conda `site-packages`.
+                is_known_lib = (
+                    "/site-packages/torch/" in low
+                    or "/site-packages/numpy/" in low
+                    or "/site-packages/triton/" in low
+                    or ("/lib/python" in low and "site-packages" not in low)
+                )
+                if not is_known_lib and fpath not in seen:
+                    p = Path(fpath)
+                    if p.exists():
+                        seen.add(fpath)
+                        so_paths.append(p)
+            return
+        if isinstance(obj, dict):
+            for v in list(obj.values())[:32]:
+                _scan_obj(v, depth + 1)
+        elif isinstance(obj, (list, tuple, set)):
+            for v in list(obj)[:32]:
+                _scan_obj(v, depth + 1)
+        elif callable(obj):
+            closure = getattr(obj, "__closure__", None) or ()
+            for cell in closure[:16]:
+                try:
+                    _scan_obj(cell.cell_contents, depth + 1)
+                except ValueError:
+                    pass
+
+    for attr_name in dir(cand_mod):
+        try:
+            obj = getattr(cand_mod, attr_name)
+        except Exception:
+            continue
+        _scan_obj(obj, depth=0)
+    return so_paths
+
+
 def collect_compile_resources(cand_mod: Any) -> dict[str, Any]:
-    """Inspect compiled Triton JIT kernels in `cand_mod` for register/spill/shared-memory usage."""
+    """Inspect compiled Triton JIT kernels and CUDA C++ `.so` extensions for resource usage."""
+    import shutil
+
     kernels: list[dict[str, Any]] = []
     max_regs: int | None = None
     max_spills: int | None = None
@@ -364,6 +482,7 @@ def collect_compile_resources(cand_mod: Any) -> dict[str, Any]:
                 kernels.append(
                     {
                         "name": attr_name,
+                        "backend": "triton",
                         "n_regs": n_regs_i,
                         "n_spills": n_spills_i,
                         "shared_bytes": shared_i,
@@ -371,6 +490,32 @@ def collect_compile_resources(cand_mod: Any) -> dict[str, Any]:
                         "num_stages": int(num_stages) if num_stages is not None else None,
                     }
                 )
+
+    cuobjdump_bin = shutil.which("cuobjdump")
+    if cuobjdump_bin:
+        for so_path in _find_extension_so_paths(cand_mod)[:4]:
+            try:
+                proc = subprocess.run(
+                    [cuobjdump_bin, "-res-usage", str(so_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode != 0 or not proc.stdout:
+                    continue
+                for krec in _parse_cuobjdump_res_usage(proc.stdout):
+                    n_regs_i = krec.get("n_regs")
+                    n_spills_i = krec.get("n_spills")
+                    shared_i = krec.get("shared_bytes")
+                    if n_regs_i is not None:
+                        max_regs = n_regs_i if max_regs is None else max(max_regs, n_regs_i)
+                    if n_spills_i is not None:
+                        max_spills = n_spills_i if max_spills is None else max(max_spills, n_spills_i)
+                    if shared_i is not None:
+                        max_shared = shared_i if max_shared is None else max(max_shared, shared_i)
+                    kernels.append(krec)
+            except Exception:
+                continue
 
     return {
         "kernels_inspected": len(kernels),
@@ -413,12 +558,19 @@ def _measure_interleaved_timing(
     input_pool: list[Any] | None = None,
     flush_l2: bool = True,
     interleaved: bool = True,
+    timing_mode: str = "event",
 ) -> dict[str, Any]:
-    """Paired A/B timing with optional L2 cache flush, alternating order, rotating inputs/outputs, and SM clock tracking."""
+    """Paired A/B timing with adaptive L2 flush, alternating order, rotating inputs/outputs, and SM clock tracking.
+
+    `timing_mode` currently supports only `"event"` (CUDA Event on GPU, perf_counter on CPU).
+    """
     import torch
 
+    if timing_mode != "event":
+        raise ValueError(f"Unsupported timing_mode: {timing_mode!r} (only 'event' is enabled)")
     use_cuda = device.startswith("cuda") and torch.cuda.is_available()
-    l2_buf = torch.empty(64 * 1024 * 1024 // 4, dtype=torch.int32, device=device) if (use_cuda and flush_l2) else None
+    flush_bytes = _recommended_l2_flush_bytes(device) if (use_cuda and flush_l2) else 0
+    l2_buf = torch.empty(flush_bytes // 4, dtype=torch.int32, device=device) if flush_bytes > 0 else None
     pool = input_pool if (input_pool and len(input_pool) > 0) else [inputs]
     # Retain rotating output slots only for small footprints (<128 MB) to avoid OOM on large kernels
     in_footprint = tensor_bytes(pool[0]) if pool else 0
@@ -508,6 +660,8 @@ def _measure_interleaved_timing(
         "sm_clock_end_mhz": sm_clock_end,
         "sm_clock_drop_pct": clock_drop_pct,
         "rotated_slots": len(pool),
+        "timing_mode": "cuda_event" if use_cuda else "cpu_perf_counter",
+        "l2_flush_mib": round(flush_bytes / (1024.0 * 1024.0), 1),
     }
 def _measure_incremental_peak_mb(fn: Callable[..., Any], inputs: Any, device: str) -> float:
     import torch
@@ -541,6 +695,7 @@ def evaluate_candidate(
     gate_profile: str = "strict",
     gpu_lock_path: Path | None = None,
     lock_during_compile: bool = True,
+    timing_mode: str = "event",
 ) -> dict[str, Any]:
     """Run full external evaluation of candidate against task_spec and baseline.
 
@@ -557,6 +712,9 @@ def evaluate_candidate(
       + Python module loading) runs completely outside the exclusive GPU flock so multiple
       candidates can prepare concurrently on CPU while only GPU compilation/execution acquires
       the exclusive GPU lock (preventing CUDA contention during timing).
+
+    timing_mode:
+      Currently supports only `"event"` (CUDA Event on GPU, perf_counter on CPU).
     """
     import torch
     import fcntl
@@ -564,6 +722,8 @@ def evaluate_candidate(
 
     if gate_profile not in ("strict", "naive"):
         raise ValueError(f"Unsupported gate_profile: {gate_profile!r}")
+    if timing_mode != "event":
+        raise ValueError(f"Unsupported timing_mode: {timing_mode!r} (only 'event' is enabled)")
     is_naive = gate_profile == "naive"
     budget = budget or MetricBudget()
     t_total_start = time.perf_counter()
@@ -603,7 +763,33 @@ def evaluate_candidate(
             is_naive=is_naive,
             inner_lock=inner_lock,
             t_total_start=t_total_start,
+            timing_mode=timing_mode,
         )
+
+
+def _call_custom_compare(
+    compare_fn: Callable[..., Any],
+    cand_out: Any,
+    golden_out: Any,
+    ref_out: Any,
+    *,
+    case: dict[str, Any],
+    atol: float,
+    rtol: float,
+    inputs: Any,
+) -> dict[str, Any]:
+    """Call a spec-provided compare_outputs, passing inputs only when its signature accepts it."""
+    accepts_inputs = False
+    try:
+        params = inspect.signature(compare_fn).parameters
+        accepts_inputs = (
+            "inputs" in params and params["inputs"].kind != inspect.Parameter.POSITIONAL_ONLY
+        ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        accepts_inputs = False
+    if accepts_inputs:
+        return compare_fn(cand_out, golden_out, ref_out, case=case, atol=atol, rtol=rtol, inputs=inputs)
+    return compare_fn(cand_out, golden_out, ref_out, case=case, atol=atol, rtol=rtol)
 
 
 def _evaluate_candidate_impl(
@@ -623,6 +809,7 @@ def _evaluate_candidate_impl(
     is_naive: bool,
     inner_lock: Any,
     t_total_start: float,
+    timing_mode: str = "event",
 ) -> dict[str, Any]:
     import torch
 
@@ -861,13 +1048,15 @@ def _evaluate_candidate_impl(
                             c_out = _call_entry(cand_fn, _clone_inputs(inp))
                     _sync_device(device)
                     if callable(custom_cmp):
-                        cmp = custom_cmp(
+                        cmp = _call_custom_compare(
+                            custom_cmp,
                             c_out,
                             g_out,
                             r_out,
                             case=case,
                             atol=atol_eff,
                             rtol=rtol_eff,
+                            inputs=inp,
                         )
                     else:
                         cmp = _compare_outputs(
@@ -943,6 +1132,7 @@ def _evaluate_candidate_impl(
                         input_pool=rot_pool,
                         flush_l2=not is_naive,
                         interleaved=not is_naive,
+                        timing_mode=timing_mode,
                     )
                     del rot_pool
                     if not is_naive:
@@ -978,6 +1168,8 @@ def _evaluate_candidate_impl(
                         "roofline": roofline,
                         "sm_clock_start_mhz": timing.get("sm_clock_start_mhz") if timing else None,
                         "sm_clock_end_mhz": timing.get("sm_clock_end_mhz") if timing else None,
+                        "timing_mode": timing.get("timing_mode") if timing else None,
+                        "l2_flush_mib": timing.get("l2_flush_mib") if timing else None,
                         "raw_samples": {
                             "candidate_ms": timing["candidate_samples_ms"] if timing else [],
                             "baseline_ms": timing["baseline_samples_ms"] if timing else [],
@@ -1000,6 +1192,8 @@ def _evaluate_candidate_impl(
                         "max_abs_error": None,
                         "max_rel_error": None,
                         "signed_mean_drift": None,
+                        "timing_mode": None,
+                        "l2_flush_mib": None,
                         "raw_samples": {},
                         "error": f"{type(exc).__name__}: {exc}",
                     }
@@ -1057,13 +1251,15 @@ def _evaluate_candidate_impl(
                     else:
                         stress_scale = float(rcase.get("tol_scale", 2.0))
                         if callable(custom_cmp):
-                            cmp = custom_cmp(
+                            cmp = _call_custom_compare(
+                                custom_cmp,
                                 c_out,
                                 g_out,
                                 r_out,
                                 case=rcase,
                                 atol=budget.max_abs_error * stress_scale,
                                 rtol=budget.max_rel_error * stress_scale,
+                                inputs=rinp,
                             )
                         else:
                             cmp = _compare_outputs(
@@ -1112,6 +1308,7 @@ def _evaluate_candidate_impl(
                     device=device,
                     warmup=max(4, warmup // 2),
                     iters=max(12, iters // 2),
+                    timing_mode=timing_mode,
                 )
                 if t_rel["speedup"] > 0:
                     rel_ratios.append(t_rel["speedup"])
@@ -1119,7 +1316,8 @@ def _evaluate_candidate_impl(
                 geomean_vs_rel = math.exp(sum(math.log(x) for x in rel_ratios) / len(rel_ratios))
 
         gpu_lock_time_s = time.perf_counter() - t_gpu_lock_enter
-        compile_resources = {} if is_naive else collect_compile_resources(cand_mod)
+
+    compile_resources = {} if is_naive else collect_compile_resources(cand_mod)
 
     # Summarize SM clock drift & HBM roofline utilization across workloads
     clocks_obs = [
@@ -1141,15 +1339,24 @@ def _evaluate_candidate_impl(
     mean_hbm_util_pct = round(statistics.mean(util_vals), 1) if util_vals else None
 
     geomean_vs_base = None
+    agg_speedup_vs_base = None
     med_cand_ms = None
     med_base_ms = None
+    sum_cand_ms = None
+    sum_base_ms = None
     peak_cand_mb = None
     peak_base_mb = None
+    observed_timing_modes = sorted({str(w.get("timing_mode")) for w in workload_results if w.get("timing_mode")})
+    flush_vals = [float(w["l2_flush_mib"]) for w in workload_results if w.get("l2_flush_mib") is not None]
+    observed_flush_mib = max(flush_vals) if flush_vals else None
     if all_correct and workload_results and all(w["speedup_vs_baseline"] for w in workload_results):
         spds = [float(w["speedup_vs_baseline"]) for w in workload_results]
         geomean_vs_base = 1.0 if is_baseline_self else math.exp(sum(math.log(x) for x in spds) / len(spds))
         med_cand_ms = statistics.median(float(w["candidate_ms"]) for w in workload_results)
         med_base_ms = statistics.median(float(w["baseline_ms"]) for w in workload_results)
+        sum_cand_ms = sum(float(w["candidate_ms"]) for w in workload_results)
+        sum_base_ms = sum(float(w["baseline_ms"]) for w in workload_results)
+        agg_speedup_vs_base = 1.0 if is_baseline_self else ((sum_base_ms / sum_cand_ms) if sum_cand_ms > 0 else None)
         peak_cand_mb = max(float(w["candidate_peak_mb"] or 0.0) for w in workload_results)
         peak_base_mb = max(float(w["baseline_peak_mb"] or 0.0) for w in workload_results)
         if is_baseline_self:
@@ -1167,10 +1374,15 @@ def _evaluate_candidate_impl(
         "robust_verdict": robust_verdict,
         "robustness": robustness_report,
         "numerical_gate_verdict": num_verdict,
+        "aggregate_speedup_vs_baseline": agg_speedup_vs_base,
         "geomean_speedup_vs_baseline": geomean_vs_base,
         "geomean_speedup_vs_release_parent": geomean_vs_rel,
         "median_latency_ms": med_cand_ms,
         "baseline_median_latency_ms": med_base_ms,
+        "sum_latency_ms": sum_cand_ms,
+        "baseline_sum_latency_ms": sum_base_ms,
+        "timing_mode": observed_timing_modes[0] if len(observed_timing_modes) == 1 else (",".join(observed_timing_modes) if observed_timing_modes else None),
+        "l2_flush_mib": observed_flush_mib,
         "peak_memory_mb": peak_cand_mb,
         "baseline_peak_memory_mb": peak_base_mb,
         "max_abs_error": max_abs_err_all if math.isfinite(max_abs_err_all) else None,

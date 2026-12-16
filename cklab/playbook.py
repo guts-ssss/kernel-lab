@@ -397,6 +397,14 @@ class TrajectoryPlaybook:
             t_qf = next((q for q in quant_families if q in t_dt), None)
             if c_qf is not None or t_qf is not None:
                 return c_qf == t_qf
+            # Multi-dtype standard float tasks (e.g. `fp16_fp32`, `fp16_bf16`) share
+            # compatible memory/reduction mechanics with their constituent float dtypes.
+            float_tokens = {"fp16", "bf16", "fp32", "float16", "bfloat16", "float32"}
+            norm = {"float16": "fp16", "bfloat16": "bf16", "float32": "fp32"}
+            c_toks = {norm.get(tok, tok) for tok in re.split(r"[^a-z0-9]+", c_dt) if tok in float_tokens}
+            t_toks = {norm.get(tok, tok) for tok in re.split(r"[^a-z0-9]+", t_dt) if tok in float_tokens}
+            if c_toks and t_toks:
+                return bool(c_toks & t_toks)
             return c_dt == t_dt
 
         scored: list[tuple[float, dict[str, Any]]] = []

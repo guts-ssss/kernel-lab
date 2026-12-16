@@ -16,7 +16,7 @@ import statistics
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .archive import RunArchive
 from .models import (
@@ -28,6 +28,8 @@ from .models import (
     sha256_file,
     utc_now,
 )
+
+EntryProbeCallable = Callable[[Path, Path, str, str], dict[str, Any]]
 
 
 def _recompute_geomean_from_raw(workloads: list[dict[str, Any]]) -> tuple[float, list[str]]:
@@ -198,9 +200,15 @@ def check_candidate_for_release(
         )
         if pr_rows and pr_rows[0]["speedup_vs_baseline"]:
             rel_parent_spd = float(pr_rows[0]["speedup_vs_baseline"])
-    spd_vs_rel = raw_result.get("geomean_speedup_vs_release_parent")
-    if spd_vs_rel is None and rel_parent_spd > 0:
-        spd_vs_rel = recomputed_spd_vs_base / rel_parent_spd
+    ratio_vs_current_rel = (recomputed_spd_vs_base / rel_parent_spd) if rel_parent_spd > 0 else None
+    direct_spd_vs_rel = raw_result.get("geomean_speedup_vs_release_parent")
+    # If another sibling trial in the same parallel round promoted a faster release
+    # after this trial was evaluated against an older parent, take the conservative
+    # minimum against the current active release instead of trusting a stale ratio.
+    if direct_spd_vs_rel is not None and ratio_vs_current_rel is not None:
+        spd_vs_rel = min(float(direct_spd_vs_rel), float(ratio_vs_current_rel))
+    else:
+        spd_vs_rel = ratio_vs_current_rel if ratio_vs_current_rel is not None else direct_spd_vs_rel
     if spd_vs_rel is None or spd_vs_rel < budget.meaningful_gain_min_speedup:
         reasons.append(
             f"meaningful_gain_not_met:{spd_vs_rel}<{budget.meaningful_gain_min_speedup}"
@@ -224,8 +232,41 @@ def _verify_fresh_public_entry(
     expected_source_path: Path,
     expected_sha256: str,
     public_entry_symbol: str,
+    entry_probe: EntryProbeCallable | None = None,
 ) -> dict[str, Any]:
-    """Load the active entry from a fresh Python subprocess and verify identity."""
+    """Load the active entry in a fresh process, preferring the target GPU worker when available."""
+    if entry_probe is not None:
+        try:
+            remote_res = entry_probe(
+                Path(entry_pointer_path),
+                Path(expected_source_path),
+                expected_sha256,
+                public_entry_symbol,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"remote_entry_probe_error:{type(exc).__name__}:{exc}"}
+        if not isinstance(remote_res, dict):
+            return {
+                "ok": False,
+                "error": f"remote_entry_probe_invalid_result:{type(remote_res).__name__}",
+            }
+        return remote_res
+    return verify_fresh_public_entry_local(
+        entry_pointer_path=entry_pointer_path,
+        expected_source_path=expected_source_path,
+        expected_sha256=expected_sha256,
+        public_entry_symbol=public_entry_symbol,
+    )
+
+
+def verify_fresh_public_entry_local(
+    entry_pointer_path: Path,
+    expected_source_path: Path,
+    expected_sha256: str,
+    public_entry_symbol: str,
+    timeout_s: float = 90.0,
+) -> dict[str, Any]:
+    """Load the active entry from a fresh Python subprocess on the current host."""
     probe = f"""
 import hashlib, importlib.util, json, pathlib, sys
 ptr = json.loads(pathlib.Path({str(entry_pointer_path)!r}).read_text(encoding='utf-8'))
@@ -238,12 +279,15 @@ fn = getattr(mod, {public_entry_symbol!r})
 assert callable(fn)
 print(json.dumps({{'resolved_path': str(src), 'resolved_sha256': sha, 'symbol': {public_entry_symbol!r}, 'callable': True}}))
 """
-    proc = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"fresh_entry_probe_timeout_after_{timeout_s}s"}
     if proc.returncode != 0:
         return {
             "ok": False,
@@ -257,7 +301,7 @@ print(json.dumps({{'resolved_path': str(src), 'resolved_sha256': sha, 'symbol': 
         and info["resolved_sha256"] == expected_sha256
         and info["callable"] is True
     )
-    return {"ok": ok, **info}
+    return {"ok": ok, "probe_mode": "local_direct", **info}
 
 
 def promote_trial_to_release(
@@ -265,6 +309,7 @@ def promote_trial_to_release(
     trial_id: str,
     mechanism_summary: str,
     exec_id: str | None = None,
+    entry_probe: EntryProbeCallable | None = None,
 ) -> dict[str, Any]:
     """Execute the 4-stage transition: qualified -> sealed -> activation-pending -> released."""
     pre = check_candidate_for_release(archive, trial_id=trial_id, exec_id=exec_id)
@@ -336,6 +381,7 @@ def promote_trial_to_release(
         expected_source_path=sealed_src,
         expected_sha256=sealed_sha,
         public_entry_symbol=contract.public_entry_symbol,
+        entry_probe=entry_probe,
     )
     if not entry_check.get("ok"):
         # Stage 4: Rollback only if pointer still points to this pending version
@@ -379,7 +425,10 @@ def promote_trial_to_release(
     }
 
 
-def audit_run_releases(archive: RunArchive) -> dict[str, Any]:
+def audit_run_releases(
+    archive: RunArchive,
+    entry_probe: EntryProbeCallable | None = None,
+) -> dict[str, Any]:
     """Full campaign completion & release audit derived directly from sealed artifacts."""
     issues: list[str] = []
     contract = archive.load_contract()
@@ -428,6 +477,7 @@ def audit_run_releases(archive: RunArchive) -> dict[str, Any]:
                 Path(latest["sealed_source_path"]),
                 latest["sealed_source_sha256"],
                 contract.public_entry_symbol,
+                entry_probe=entry_probe,
             )
             if not fc.get("ok"):
                 issues.append(f"active_entry_fresh_probe_failed:{fc}")

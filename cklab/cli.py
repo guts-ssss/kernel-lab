@@ -48,10 +48,12 @@ def cmd_search(args: argparse.Namespace) -> int:
     llm = LLMClient(model=args.model or None, base_url=args.llm_url or None, temperature=args.temperature, seed=args.seed)
     playbook = TrajectoryPlaybook(Path(args.playbook_dir)) if args.playbook_dir else None
 
+    entry_probe = None
     if args.queue_dir:
         qeval = FSxQueueEvaluator(Path(args.queue_dir), timeout_s=args.request_timeout)
         qeval.wait_for_worker_ready(timeout_s=args.worker_wait_s)
         evaluator = qeval.evaluate
+        entry_probe = qeval.probe_entry
     else:
         def _local_eval(**kwargs: Any) -> dict[str, Any]:
             return evaluate_candidate(device=args.device, **kwargs)
@@ -80,6 +82,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         compile_self_repair=not args.no_compile_repair,
         strict_dtype_match=not args.no_strict_dtype,
         suppress_high_hurt=not args.no_suppress_high_hurt,
+        entry_probe=entry_probe,
     )
     _pp(summary)
     return 0
@@ -177,6 +180,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     monitor_info: dict[str, Any] = {"monitor_html": str(monitor_html)}
 
     try:
+        entry_probe = None
         if args.queue_dir:
             qdirs = [Path(x.strip()) for x in str(args.queue_dir).split(",") if x.strip()]
             active_queue_dir = qdirs[0]
@@ -184,10 +188,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                 qeval = FSxQueueEvaluator(qdirs[0], timeout_s=defaults["request_timeout"])
                 qeval.wait_for_worker_ready(timeout_s=args.worker_wait_s)
                 evaluator = qeval.evaluate
+                entry_probe = qeval.probe_entry
             else:
                 pool_eval = FSxPoolEvaluator(qdirs, timeout_s=defaults["request_timeout"])
                 pool_eval.wait_for_any_ready(timeout_s=args.worker_wait_s)
                 evaluator = pool_eval.evaluate
+                entry_probe = pool_eval.probe_entry
         elif use_hyperpod:
             hp = HyperPodClient(api_base=args.api_base or None)
             n_workers = max(1, int(gpus))
@@ -222,6 +228,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             pool_eval = FSxPoolEvaluator(qdirs, timeout_s=float(defaults["request_timeout"]))
             pool_eval.wait_for_any_ready(timeout_s=args.worker_wait_s)
             evaluator = pool_eval.evaluate
+            entry_probe = pool_eval.probe_entry
         else:
             local_dev = "cuda" if device_mode == "cuda" else "cpu"
 
@@ -277,9 +284,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             iters=iters,
             compile_self_repair=not args.no_compile_repair,
             on_round_complete=_refresh_monitor,
+            entry_probe=entry_probe,
         )
         _refresh_monitor(0, {})
-        audit_res = audit_run_releases(archive)
+        audit_res = audit_run_releases(archive, entry_probe=entry_probe)
         distill_res = None
         if (not args.no_distill) and playbook is not None:
             distill_res = distill_run_to_playbook(archive=archive, playbook=playbook, llm_client=None)
@@ -513,7 +521,12 @@ def cmd_query(args: argparse.Namespace) -> int:
 
 def cmd_audit(args: argparse.Namespace) -> int:
     archive = RunArchive(Path(args.run_dir))
-    res = audit_run_releases(archive)
+    entry_probe = None
+    if getattr(args, "queue_dir", ""):
+        qeval = FSxQueueEvaluator(Path(args.queue_dir), timeout_s=args.request_timeout)
+        qeval.wait_for_worker_ready(timeout_s=args.worker_wait_s)
+        entry_probe = qeval.probe_entry
+    res = audit_run_releases(archive, entry_probe=entry_probe)
     _pp(res)
     return 0 if res["ok"] else 1
 
@@ -544,7 +557,17 @@ def cmd_audit_ablation(args: argparse.Namespace) -> int:
 
 def cmd_promote(args: argparse.Namespace) -> int:
     archive = RunArchive(Path(args.run_dir))
-    res = promote_trial_to_release(archive, trial_id=args.trial_id, mechanism_summary=args.summary)
+    entry_probe = None
+    if getattr(args, "queue_dir", ""):
+        qeval = FSxQueueEvaluator(Path(args.queue_dir), timeout_s=args.request_timeout)
+        qeval.wait_for_worker_ready(timeout_s=args.worker_wait_s)
+        entry_probe = qeval.probe_entry
+    res = promote_trial_to_release(
+        archive,
+        trial_id=args.trial_id,
+        mechanism_summary=args.summary,
+        entry_probe=entry_probe,
+    )
     _pp(res)
     return 0 if res.get("promoted") else 1
 
@@ -560,10 +583,12 @@ def cmd_record_trial(args: argparse.Namespace) -> int:
         archive.query_readonly("SELECT source_path FROM trials WHERE trial_id = 'baseline'")[0]["source_path"]
     )
 
+    entry_probe = None
     if args.queue_dir:
         qeval = FSxQueueEvaluator(Path(args.queue_dir), timeout_s=args.request_timeout)
         qeval.wait_for_worker_ready(timeout_s=args.worker_wait_s)
         evaluator = qeval.evaluate
+        entry_probe = qeval.probe_entry
     else:
         def _local_eval(**kwargs: Any) -> dict[str, Any]:
             return evaluate_candidate(device=args.device, **kwargs)
@@ -660,6 +685,7 @@ def cmd_record_trial(args: argparse.Namespace) -> int:
             trial_id=tid,
             mechanism_summary=f"{args.direction} | {args.hypothesis}",
             exec_id=ev["exec_id"],
+            entry_probe=entry_probe,
         )
     _pp(
         {
@@ -946,6 +972,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_a = sub.add_parser("audit")
     p_a.add_argument("--run-dir", required=True)
+    p_a.add_argument("--queue-dir", default="")
+    p_a.add_argument("--worker-wait-s", type=float, default=300.0)
+    p_a.add_argument("--request-timeout", type=float, default=360.0)
     p_a.set_defaults(func=cmd_audit)
 
     p_aa = sub.add_parser("audit-ablation", help="Run uniform strict blind audit on a completed run (claimed-best & oracle-filtered best)")
@@ -964,6 +993,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_p.add_argument("--run-dir", required=True)
     p_p.add_argument("--trial-id", required=True)
     p_p.add_argument("--summary", required=True)
+    p_p.add_argument("--queue-dir", default="")
+    p_p.add_argument("--worker-wait-s", type=float, default=300.0)
+    p_p.add_argument("--request-timeout", type=float, default=360.0)
     p_p.set_defaults(func=cmd_promote)
 
     p_rt = sub.add_parser("record-trial", help="Register, evaluate, and optionally promote a candidate Python file")

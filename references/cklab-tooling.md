@@ -8,11 +8,11 @@
 |---|---|
 | `cklab/archive.py` | Immutable source snapshots, append-only `ledger.jsonl`, atomic read-only `archive.sqlite` (enforced via `set_authorizer`), canonical `trial_001` / `exec_001` / `version_001` IDs, three comparison roles, atomic `update_trial_source()` for compile self-repair, `CONTINUATION.md`. |
 | `cklab/hardware_model.py` | Reference GPU throughput profiles (B300/B200/H200/H100), low-latency vs high-throughput regime classification, HBM roofline floor estimation, and curated Blackwell `hardware_lesson` seed cards. |
-| `cklab/verifier.py` | External checks outside the LLM: static AST & runtime anti-cheat, independent high-precision golden correctness, elementwise magnitude + directional-drift dual gate, robustness stress workloads (plus automatic `M=0`, `M=1`, non-contiguous stride probes), rotating cold-L2 paired timing with SM clock throttling check, compiled register/spill/shared-memory inspection, and separate incremental peak memory. |
-| `cklab/release_checker.py` | Mechanical release auditor & 4-stage transition (`qualified -> sealed -> activation-pending -> released`) with fresh-process public entry verification and raw-sample budget recomputation. |
+| `cklab/verifier.py` | External checks outside the LLM: static AST & runtime anti-cheat, independent high-precision golden correctness, elementwise magnitude + directional-drift dual gate, robustness stress workloads (plus automatic `M=0`, `M=1`, non-contiguous stride probes), rotating adaptive (`>=2x` hardware L2) paired timing with SM clock throttling check, Triton / CUDA C++ (`cuobjdump`) register-spill-shared-memory inspection, timing metadata, and separate incremental peak memory. |
+| `cklab/release_checker.py` | Mechanical release auditor & 4-stage transition (`qualified -> sealed -> activation-pending -> released`) with fresh-process public entry verification (local or routed to the target GPU worker), conservative parallel-round release-parent recomputation, and raw-sample budget recomputation. |
 | `cklab/playbook.py` | Distills completed runs into structured `TrajectoryCard` items (`winning_transition` gated by `min_win_speedup=1.10`, `stepping_stone`, `anti_pattern`, demand-gated `hardware_lesson`), enforces anti-negative-transfer retrieval (`strict_dtype_match=True`, `suppress_high_hurt=True`, `min_score`, `diversify_source_tasks=True`, contamination isolation), tracks closed-loop empirical feedback (`usage.jsonl`), and exposes `doctor()` & `merge_from()` ops helpers. |
 | `cklab/search.py` | Stateless LLM Controller (`Query` RO SQL + hardware cost-model/roofline awareness + top-4 elite pinning + slowest-workload sorting + parallel `Expand`), UCB & greedy baselines, Blackwell/CUTLASS 4.4 SM100 C++ contract injection, 1x automatic compile/JIT self-repair, code-hash dedup, `on_round_complete` live-monitor hook, and Warm Restart from ledger. |
-| `cklab/gpu_worker.py` & `cklab/hyperpod.py` | Lock-decoupled persistent GPU evaluation worker over shared FSx queues, HyperPod job lifecycle (`list_training_jobs`, `cleanup_cklab_jobs`), and elastic multi-worker `FSxPoolEvaluator` (starts on `>=1` ready worker, preemption relay, and `active_requests`-checked stale-orphan rescue). |
+| `cklab/gpu_worker.py` & `cklab/hyperpod.py` | Lock-decoupled persistent GPU evaluation worker over shared FSx queues, per-request subprocess `PYTHONPATH` propagation, remote `probe_entry` support, HyperPod job lifecycle (`list_training_jobs`, `cleanup_cklab_jobs`), and elastic multi-worker `FSxPoolEvaluator` (starts on `>=1` ready worker, preemption relay, and `active_requests`-checked stale-orphan rescue). |
 | `cklab/scaffold.py` & `cklab/adapters/sol_execbench.py` | 10-line `cklab.yaml` config loader, `init-task` project scaffolder (`forward`, `fwd_bwd`, `quant_gemm`, `attention`), `from_torch_module()` PyTorch onboarding helper, and thin SOL-ExecBench B200 (`sm_100a`) submission sanitizer. |
 | `cklab/monitor.py` & `cklab/monitor_ui.html` | Real-time localhost monitoring dashboard (5s polling) and self-contained static HTML exporter rendering the Trial/Version relationship flowchart (`derives`, `sealed_as`, `release_chain`, `informs`, `rolled_back`), three-role inspector, per-workload table, and source diffs. Supports both `cklab` runs and classic `kernel-lab/campaign-state@1` JSON files. |
 
@@ -72,5 +72,9 @@ python3 -m cklab.cli monitor \
 
 # 6. Audit releases and compare cold vs playbook runs
 python3 -m cklab.cli audit --run-dir runs/exp2_warm
+# Route fresh-process public-entry verification to the target GPU worker:
+python3 -m cklab.cli audit --run-dir runs/exp2_warm --queue-dir path/to/worker_queue
+python3 -m cklab.cli promote --run-dir runs/exp2_warm --trial-id trial_001 \
+  --summary "verified entry" --queue-dir path/to/worker_queue
 python3 -m cklab.cli compare-runs runs/exp2_cold runs/exp2_warm
 ```

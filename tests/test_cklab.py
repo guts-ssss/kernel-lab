@@ -1782,5 +1782,391 @@ class TestCKLab(unittest.TestCase):
         self.assertIn("card_fp16_row", winning_ids)
         self.assertNotIn("card_fp8_other", winning_ids)
 
+    def test_readonly_env_whitelist_and_auto_edge_k_dim(self):
+        good_code = (
+            "import os\n"
+            "CUTLASS = os.environ.get('CUTLASS_DIR', '/opt/cutlass')\n"
+            "CUDA = os.getenv('CUDA_HOME', '/usr/local/cuda')\n"
+            "def kernel_forward(x):\n"
+            "    return x\n"
+        )
+        res_good = static_anti_cheat_check(good_code)
+        self.assertTrue(res_good["passed"], res_good)
+
+        self.assertFalse(static_anti_cheat_check("import os\nos.environ['FOO'] = '1'\ndef kernel_forward(x): return x\n")["passed"])
+        self.assertFalse(static_anti_cheat_check("import os\ntok = os.environ.get('SECRET_TOKEN')\ndef kernel_forward(x): return x\n")["passed"])
+        self.assertFalse(static_anti_cheat_check("import os\ntok = os.getenv('AWS_ACCESS_KEY_ID')\ndef kernel_forward(x): return x\n")["passed"])
+
+        gemm_spec = self.root / "gemm_mnk_spec.py"
+        gemm_spec.write_text(
+            "import torch\n"
+            "CORRECTNESS_REPLICATES = 1\n"
+            "def get_workloads():\n"
+            "    return [{'case_id': 'g1', 'M': 16, 'N': 16, 'K': 32}]\n"
+            "def get_robustness_workloads():\n"
+            "    return []\n"
+            "def make_inputs(case, seed=0, device='cpu'):\n"
+            "    g = torch.Generator().manual_seed(seed)\n"
+            "    M, N, K = case['M'], case['N'], case['K']\n"
+            "    return {'a': torch.randn((M, K), generator=g), 'b': torch.randn((N, K), generator=g)}\n"
+            "def golden_reference(a, b):\n"
+            "    return a @ b.T\n",
+            encoding="utf-8",
+        )
+        gemm_base = self.root / "gemm_mnk_base.py"
+        gemm_base.write_text("def kernel_forward(a, b):\n    return a @ b.T\n", encoding="utf-8")
+        res_full = evaluate_candidate(
+            task_spec_path=gemm_spec,
+            baseline_source_path=gemm_base,
+            candidate_source_path=gemm_base,
+            device="cpu",
+            warmup=1,
+            iters=2,
+            run_robustness=True,
+            is_baseline_self=True,
+        )
+        self.assertTrue(res_full["correct"], res_full)
+        self.assertEqual(res_full["robust_verdict"], "ROBUST", res_full.get("robustness"))
+        self.assertGreaterEqual(res_full["robustness"]["cases_passed"], 3)
+
+        res_screen = evaluate_candidate(
+            task_spec_path=gemm_spec,
+            baseline_source_path=gemm_base,
+            candidate_source_path=gemm_base,
+            device="cpu",
+            warmup=1,
+            iters=2,
+            run_robustness=True,
+            screen_only=True,
+        )
+        self.assertEqual(res_screen["status"], "screen_ok")
+        self.assertTrue(res_screen["correct"])
+        self.assertEqual(res_screen["robust_verdict"], "UNCHECKED")
+        self.assertEqual(len(res_screen["workloads"]), 1)
+        self.assertIsNone(res_screen["workloads"][0]["candidate_ms"])
+
+    def test_streaming_slot_refill_no_batch_barrier(self):
+        import threading
+        import time
+        from cklab.models import sha256_text
+        from cklab.search import run_search_campaign
+
+        contract = TaskContract(
+            task_id="test_stream_slots",
+            name="Streaming Slot Refill Test",
+            operator_family="elementwise",
+            hardware_target="cpu",
+            dtype="fp32",
+            public_entry_symbol="kernel_forward",
+            problem_spec_path=str(self.spec_path),
+            reference_spec_path=str(self.spec_path),
+            baseline_source_path=str(self.base_path),
+        )
+        archive = RunArchive.init_run(
+            self.root / "run_streaming",
+            "run_streaming",
+            contract,
+            self.base_path.read_text(encoding="utf-8"),
+            playbook_mode="off",
+        )
+
+        events: list[tuple[str, float]] = []
+        ev_lock = threading.Lock()
+        t0 = time.perf_counter()
+        slow_started = threading.Event()
+        fast_followup_started_while_slow_running = False
+        slow_done = threading.Event()
+
+        class _StreamLLM:
+            model = "mock-stream"
+            temperature = 0.0
+            seed = 0
+            total_calls = 0
+            total_prompt_tokens = 0
+            total_completion_tokens = 0
+
+            def __init__(self) -> None:
+                self._n = 0
+                self._c = 0
+                self._lock = threading.Lock()
+
+            def complete_json(self, user_prompt: str, system: str = "") -> dict:
+                with self._lock:
+                    self.total_calls += 1
+                    if self._n == 0:
+                        self._n += 2
+                        return {
+                            "analysis": "initial wave",
+                            "expansions": [
+                                {"parent_id": "baseline", "direction": "SLOW_BRANCH", "hypothesis": "slow compile"},
+                                {"parent_id": "baseline", "direction": "FAST_BRANCH_1", "hypothesis": "fast compile"},
+                            ],
+                        }
+                    self._n += 1
+                    return {
+                        "analysis": "refill slot",
+                        "expansions": [
+                            {"parent_id": "baseline", "direction": f"FAST_FOLLOWUP_{self._n}", "hypothesis": "refill"},
+                        ],
+                    }
+
+            def chat(self, messages: list[dict[str, str]], max_tokens: int = 4096) -> str:
+                prompt = messages[-1]["content"]
+                with self._lock:
+                    self.total_calls += 1
+                    self._c += 1
+                    cid = self._c
+                tag = "SLOW_BRANCH" if "SLOW_BRANCH" in prompt else f"FAST_{cid}"
+                return f"```python\n# TAG={tag}\ndef kernel_forward(x):\n    return x * 1.0 + ({cid} * 0.0)\n```"
+
+        def _eval_stream(
+            task_spec_path,
+            baseline_source_path,
+            candidate_source_path,
+            public_entry_symbol="kernel_forward",
+            budget=None,
+            warmup=1,
+            iters=1,
+            run_robustness=True,
+            is_baseline_self=False,
+            release_parent_source_path=None,
+            gate_profile="strict",
+            screen_only=False,
+        ):
+            nonlocal fast_followup_started_while_slow_running
+            code = Path(candidate_source_path).read_text(encoding="utf-8")
+            b_sha = sha256_text(Path(baseline_source_path).read_text(encoding="utf-8"))
+            c_sha = sha256_text(code)
+            if is_baseline_self:
+                return _make_mock_eval(cand_sha=c_sha, base_sha=b_sha, cand_ms=1.0, base_ms=1.0)
+            if screen_only:
+                return {"status": "screen_ok", "screen_only": True, "correct": True, "anti_cheat_pass": True, "robust_verdict": "UNCHECKED", "workloads": []}
+            if "TAG=SLOW_BRANCH" in code:
+                slow_started.set()
+                with ev_lock:
+                    events.append(("slow_start", time.perf_counter() - t0))
+                time.sleep(0.6)
+                slow_done.set()
+                with ev_lock:
+                    events.append(("slow_end", time.perf_counter() - t0))
+                return _make_mock_eval(cand_sha=c_sha, base_sha=b_sha, cand_ms=1.0 / 1.30, base_ms=1.0)
+            slow_started.wait(timeout=2.0)
+            if "TAG=FAST_3" in code and not slow_done.is_set():
+                fast_followup_started_while_slow_running = True
+            with ev_lock:
+                events.append((f"fast_{code.splitlines()[0]}", time.perf_counter() - t0))
+            time.sleep(0.05)
+            return _make_mock_eval(cand_sha=c_sha, base_sha=b_sha, cand_ms=1.0 / 1.15, base_ms=1.0)
+
+        summary = run_search_campaign(
+            archive=archive,
+            evaluator=_eval_stream,
+            llm=_StreamLLM(),
+            controller_type="llm",
+            max_trials=3,
+            parallel_children=2,
+            auto_promote=False,
+            streaming_slots=True,
+            fast_screen_enabled=False,
+            verbose=False,
+        )
+        self.assertTrue(summary["streaming_slots"])
+        self.assertEqual(summary["trials_executed"], 3)
+        self.assertTrue(
+            fast_followup_started_while_slow_running,
+            f"Expected 3rd child to launch before slow sibling finished; events={events}",
+        )
+
+    def test_multiturn_fast_screen_inner_repair_and_grafting(self):
+        from cklab.models import sha256_text
+        from cklab.search import _compute_per_shape_pareto, _format_archive_summary, run_search_campaign
+
+        contract = TaskContract(
+            task_id="test_inner_graft",
+            name="Inner Screen Repair & Grafting Test",
+            operator_family="gemm",
+            hardware_target="B300_sm103",
+            dtype="fp16",
+            public_entry_symbol="kernel_forward",
+            problem_spec_path=str(self.spec_path),
+            reference_spec_path=str(self.spec_path),
+            baseline_source_path=str(self.base_path),
+        )
+        archive = RunArchive.init_run(
+            self.root / "run_inner_graft",
+            "run_inner_graft",
+            contract,
+            self.base_path.read_text(encoding="utf-8"),
+            playbook_mode="off",
+        )
+
+        base_code = self.base_path.read_text(encoding="utf-8")
+        base_sha = sha256_text(base_code)
+        archive.record_execution("baseline", _make_mock_eval(cand_sha=base_sha, base_sha=base_sha, cand_ms=1.0, base_ms=1.0), stage="baseline")
+
+        def _two_shape_eval(code: str, spd_small: float, spd_large: float) -> dict:
+            gm = (spd_small * spd_large) ** 0.5
+            res = _make_mock_eval(cand_sha=sha256_text(code), base_sha=base_sha, cand_ms=1.0 / gm, base_ms=1.0, cases=["shape_small", "shape_large"])
+            res["workloads"] = [
+                {
+                    "case_id": "shape_small",
+                    "correct": True,
+                    "candidate_ms": 1.0 / spd_small,
+                    "baseline_ms": 1.0,
+                    "speedup_vs_baseline": spd_small,
+                    "candidate_peak_mb": 10.0,
+                    "baseline_peak_mb": 10.0,
+                    "max_abs_error": 1e-4,
+                    "max_rel_error": 1e-4,
+                    "signed_mean_drift": 0.0,
+                    "raw_samples": {"candidate_ms": [1.0 / spd_small] * 5, "baseline_ms": [1.0] * 5},
+                },
+                {
+                    "case_id": "shape_large",
+                    "correct": True,
+                    "candidate_ms": 1.0 / spd_large,
+                    "baseline_ms": 1.0,
+                    "speedup_vs_baseline": spd_large,
+                    "candidate_peak_mb": 10.0,
+                    "baseline_peak_mb": 10.0,
+                    "max_abs_error": 1e-4,
+                    "max_rel_error": 1e-4,
+                    "signed_mean_drift": 0.0,
+                    "raw_samples": {"candidate_ms": [1.0 / spd_large] * 5, "baseline_ms": [1.0] * 5},
+                },
+            ]
+            return res
+
+        code_a = "# SPECIALIST_SMALL\ndef kernel_forward(x):\n    return x * 1.0\n"
+        code_b = "# SPECIALIST_LARGE\ndef kernel_forward(x):\n    return x + 0.0\n"
+        t1 = archive.register_trial(code=code_a, source_parent_id="baseline", direction="small specialist", hypothesis="fast small")
+        archive.record_execution(t1["trial_id"], _two_shape_eval(code_a, 1.50, 0.90), stage="qualification")
+        t2 = archive.register_trial(code=code_b, source_parent_id="baseline", direction="large specialist", hypothesis="fast large")
+        archive.record_execution(t2["trial_id"], _two_shape_eval(code_b, 0.90, 1.60), stage="qualification")
+
+        pareto = _compute_per_shape_pareto(archive)
+        self.assertTrue(pareto["has_opportunity"], pareto)
+        self.assertEqual(pareto["cases"]["shape_small"]["trial_id"], "trial_001")
+        self.assertEqual(pareto["cases"]["shape_large"]["trial_id"], "trial_002")
+        self.assertAlmostEqual(pareto["grafted_geomean"], (1.50 * 1.60) ** 0.5, places=3)
+        summary_txt = _format_archive_summary(archive)
+        self.assertIn("CROSS-BRANCH PER-SHAPE GRAFTING OPPORTUNITY", summary_txt)
+        self.assertIn("shape_small", summary_txt)
+        self.assertIn("shape_large", summary_txt)
+
+        seen_child_prompts: list[str] = []
+        full_eval_calls = 0
+        screen_calls = 0
+
+        class _GraftRepairLLM:
+            model = "mock-graft"
+            temperature = 0.0
+            seed = 0
+            total_calls = 0
+            total_prompt_tokens = 0
+            total_completion_tokens = 0
+
+            def __init__(self) -> None:
+                self.attempt = 0
+
+            def complete_json(self, user_prompt: str, system: str = "") -> dict:
+                self.total_calls += 1
+                return {
+                    "analysis": "graft small + large specialists",
+                    "expansions": [
+                        {
+                            "parent_id": "trial_002",
+                            "donor_ids": ["trial_001"],
+                            "direction": "Graft trial_001 small kernel with trial_002 large kernel",
+                            "hypothesis": "Reach 1.55x geomean via per-shape dispatch",
+                            "mechanism_tags": ["shape_dispatch"],
+                        }
+                    ],
+                }
+
+            def chat(self, messages: list[dict[str, str]], max_tokens: int = 4096) -> str:
+                self.total_calls += 1
+                self.attempt += 1
+                seen_child_prompts.append(messages[-1]["content"])
+                if self.attempt == 1:
+                    return "```python\n# ATTEMPT=1_COMPILE_ERR\ndef kernel_forward(x):\n    return x\n```"
+                if self.attempt == 2:
+                    return "```python\n# ATTEMPT=2_NUM_ERR\ndef kernel_forward(x):\n    return x\n```"
+                return "```python\n# ATTEMPT=3_GRAFT_OK\ndef kernel_forward(x):\n    return x + 0.0 * 1.0\n```"
+
+        def _eval_graft(
+            task_spec_path,
+            baseline_source_path,
+            candidate_source_path,
+            public_entry_symbol="kernel_forward",
+            budget=None,
+            warmup=1,
+            iters=1,
+            run_robustness=True,
+            is_baseline_self=False,
+            release_parent_source_path=None,
+            gate_profile="strict",
+            screen_only=False,
+        ):
+            nonlocal full_eval_calls, screen_calls
+            code = Path(candidate_source_path).read_text(encoding="utf-8")
+            if screen_only:
+                screen_calls += 1
+                if "ATTEMPT=1_COMPILE_ERR" in code:
+                    return {
+                        "status": "compile_or_runtime_error",
+                        "screen_only": True,
+                        "correct": False,
+                        "anti_cheat_pass": True,
+                        "robust_verdict": "UNCHECKED",
+                        "failure_category": "compile_or_launch",
+                        "failure_summary": "nvcc error: identifier foo undefined",
+                        "workloads": [],
+                    }
+                if "ATTEMPT=2_NUM_ERR" in code:
+                    return {
+                        "status": "screen_failed",
+                        "screen_only": True,
+                        "correct": False,
+                        "anti_cheat_pass": True,
+                        "robust_verdict": "UNCHECKED",
+                        "failure_category": "numerical_accuracy",
+                        "failure_summary": "case=shape_small max_abs=2.5e-1",
+                        "workloads": [],
+                    }
+                return {
+                    "status": "screen_ok",
+                    "screen_only": True,
+                    "correct": True,
+                    "anti_cheat_pass": True,
+                    "robust_verdict": "UNCHECKED",
+                    "workloads": [],
+                }
+            full_eval_calls += 1
+            return _two_shape_eval(code, 1.50, 1.60)
+
+        summary = run_search_campaign(
+            archive=archive,
+            evaluator=_eval_graft,
+            llm=_GraftRepairLLM(),
+            controller_type="llm",
+            max_trials=3,
+            parallel_children=1,
+            child_max_inner_turns=3,
+            fast_screen_enabled=True,
+            verbose=False,
+        )
+        self.assertEqual(screen_calls, 3)
+        self.assertEqual(full_eval_calls, 1)
+        self.assertEqual(summary["fast_screens_run"], 3)
+        self.assertEqual(summary["inner_repairs_used"], 2)
+        self.assertEqual(summary["inner_repairs_succeeded"], 1)
+        self.assertEqual(summary["graft_trials"], 1)
+        self.assertAlmostEqual(summary["best_speedup_vs_baseline"], (1.50 * 1.60) ** 0.5, places=3)
+        self.assertIn("SPECIALIST_SMALL", seen_child_prompts[0])
+        self.assertIn("CROSS-BRANCH GRAFTING DONORS", seen_child_prompts[0])
+        row3 = archive.query_readonly("SELECT donor_ids_json FROM trials WHERE trial_id = 'trial_003'")[0]
+        self.assertEqual(json.loads(row3["donor_ids_json"]), ["trial_001"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -96,6 +96,7 @@ def run_single_eval_request(
         gpu_lock_path=gpu_lock_path,
         lock_during_compile=effective_lock_during_compile,
         timing_mode=str(req.get("timing_mode", "event")),
+        screen_only=bool(req.get("screen_only", False)),
     )
     result["request_id"] = req.get("request_id")
     result["worker_host"] = socket.gethostname()

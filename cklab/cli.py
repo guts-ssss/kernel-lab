@@ -83,6 +83,10 @@ def cmd_search(args: argparse.Namespace) -> int:
         strict_dtype_match=not args.no_strict_dtype,
         suppress_high_hurt=not args.no_suppress_high_hurt,
         entry_probe=entry_probe,
+        streaming_slots=not args.no_streaming_slots,
+        child_max_inner_turns=args.child_inner_turns,
+        fast_screen_enabled=not args.no_fast_screen,
+        robustness_on_best_only=args.robustness_on_best_only,
     )
     _pp(summary)
     return 0
@@ -285,6 +289,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             compile_self_repair=not args.no_compile_repair,
             on_round_complete=_refresh_monitor,
             entry_probe=entry_probe,
+            streaming_slots=not args.no_streaming_slots,
+            child_max_inner_turns=args.child_inner_turns,
+            fast_screen_enabled=not args.no_fast_screen,
+            robustness_on_best_only=args.robustness_on_best_only,
         )
         _refresh_monitor(0, {})
         audit_res = audit_run_releases(archive, entry_probe=entry_probe)
@@ -859,6 +867,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--no-compile-repair", action="store_true", help="Disable 1x automatic compile/JIT self-repair")
     p_s.add_argument("--no-strict-dtype", action="store_true", help="Allow cross-dtype trajectory card retrieval")
     p_s.add_argument("--no-suppress-high-hurt", action="store_true", help="Do not auto-retire high-hurt Playbook cards")
+    p_s.add_argument("--child-inner-turns", type=int, default=3, help="Max inner fast-screen + repair turns per child (default 3)")
+    p_s.add_argument("--no-streaming-slots", action="store_true", help="Use synchronous round barrier instead of async streaming slot refill")
+    p_s.add_argument("--no-fast-screen", action="store_true", help="Disable 1st-workload fast screen before full multi-workload timing")
+    p_s.add_argument("--robustness-on-best-only", action="store_true", help="Defer full robustness checks until a candidate rivals/beats current best")
     p_s.add_argument("--model", default="")
     p_s.add_argument("--llm-url", default="")
     p_s.add_argument("--temperature", type=float, default=0.2)
@@ -944,6 +956,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--worker-wait-s", type=float, default=600.0)
     p_run.add_argument("--no-auto-promote", action="store_true")
     p_run.add_argument("--no-compile-repair", action="store_true")
+    p_run.add_argument("--child-inner-turns", type=int, default=3, help="Max inner fast-screen + repair turns per child (default 3)")
+    p_run.add_argument("--no-streaming-slots", action="store_true", help="Use synchronous round barrier instead of async streaming slot refill")
+    p_run.add_argument("--no-fast-screen", action="store_true", help="Disable 1st-workload fast screen before full multi-workload timing")
+    p_run.add_argument("--robustness-on-best-only", action="store_true", help="Defer full robustness checks until a candidate rivals/beats current best")
     p_run.add_argument("--no-distill", action="store_true")
     p_run.add_argument("--monitor-port", type=int, default=8776, help="Preferred localhost port for auto-opened live monitor")
     p_run.add_argument("--no-live-monitor", action="store_true", help="Disable auto-opened live HTTP/Share monitor during run")

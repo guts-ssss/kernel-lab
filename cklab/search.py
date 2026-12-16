@@ -12,8 +12,10 @@ Implements:
 from __future__ import annotations
 
 import concurrent.futures
+import inspect
 import json
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -79,6 +81,75 @@ def _compact_error_head_tail(text: str, max_len: int = 260) -> str:
     head = max_len // 3
     tail = max_len - head - 5
     return f"{s[:head]} ... {s[-tail:]}"
+
+
+def _compute_per_shape_pareto(archive: RunArchive) -> dict[str, Any]:
+    """Compute per-workload Pareto best trials across all valid non-baseline executions.
+
+    Detects cross-branch specialization opportunities (CompoundingKernel §7 grafting):
+    returns the winning trial per `case_id`, theoretical grafted geomean/aggregate speedup,
+    and the relative upside over the best single trial in the archive.
+    """
+    rows = archive.query_readonly(
+        "SELECT w.trial_id, w.case_id, w.candidate_ms, w.baseline_ms, w.speedup_vs_baseline, "
+        "v.geomean_speedup_vs_baseline AS trial_geomean "
+        "FROM workload_evals w "
+        "JOIN v_scored_trials v ON v.exec_id = w.exec_id "
+        "WHERE v.is_baseline = 0 AND v.correct = 1 AND v.anti_cheat_pass = 1 "
+        "AND v.robust_verdict != 'NOT_ROBUST' "
+        "AND w.correct = 1 AND w.speedup_vs_baseline IS NOT NULL AND w.speedup_vs_baseline > 0"
+    )
+    if not rows:
+        return {"has_opportunity": False, "cases": {}, "donor_trials": []}
+
+    by_case: dict[str, dict[str, Any]] = {}
+    best_single_geomean = 0.0
+    best_single_trial: str | None = None
+    for r in rows:
+        cid = str(r["case_id"])
+        spd = float(r["speedup_vs_baseline"])
+        tgm = float(r["trial_geomean"] or 0.0)
+        if tgm > best_single_geomean:
+            best_single_geomean = tgm
+            best_single_trial = str(r["trial_id"])
+        prev = by_case.get(cid)
+        if prev is None or spd > float(prev["speedup_vs_baseline"]):
+            by_case[cid] = {
+                "trial_id": str(r["trial_id"]),
+                "case_id": cid,
+                "candidate_ms": float(r["candidate_ms"]) if r.get("candidate_ms") is not None else None,
+                "baseline_ms": float(r["baseline_ms"]) if r.get("baseline_ms") is not None else None,
+                "speedup_vs_baseline": spd,
+            }
+
+    if len(by_case) < 2:
+        return {"has_opportunity": False, "cases": by_case, "donor_trials": []}
+
+    spds = [float(v["speedup_vs_baseline"]) for v in by_case.values()]
+    grafted_geomean = math.exp(sum(math.log(s) for s in spds) / len(spds))
+    sum_base = sum(float(v["baseline_ms"]) for v in by_case.values() if v.get("baseline_ms") is not None)
+    sum_cand = sum(float(v["candidate_ms"]) for v in by_case.values() if v.get("candidate_ms") is not None)
+    grafted_agg = (sum_base / sum_cand) if (sum_base > 0 and sum_cand > 0) else None
+
+    win_counts: dict[str, int] = {}
+    for v in by_case.values():
+        tid = v["trial_id"]
+        win_counts[tid] = win_counts.get(tid, 0) + 1
+    donor_trials = sorted(win_counts.keys(), key=lambda tid: (-win_counts[tid], tid))
+    gain_ratio = (grafted_geomean / best_single_geomean) if best_single_geomean > 0 else 1.0
+    has_opportunity = len(donor_trials) >= 2 and gain_ratio >= 1.015
+
+    return {
+        "has_opportunity": has_opportunity,
+        "best_single_trial": best_single_trial,
+        "best_single_geomean": round(best_single_geomean, 4),
+        "grafted_geomean": round(grafted_geomean, 4),
+        "grafted_aggregate": round(grafted_agg, 4) if grafted_agg is not None else None,
+        "gain_ratio": round(gain_ratio, 4),
+        "donor_trials": donor_trials,
+        "win_counts": win_counts,
+        "cases": by_case,
+    }
 
 
 def _format_archive_summary(
@@ -186,6 +257,22 @@ def _format_archive_summary(
                     f"  - {w['case_id']}: cand={w['candidate_ms']:.4f}ms, base={w['baseline_ms']:.4f}ms, "
                     f"speedup={w['speedup_vs_baseline']:.3f}x, max_abs_err={w['max_abs_error']:.2e}{rf_note}"
                 )
+
+    pareto = _compute_per_shape_pareto(archive)
+    if pareto.get("has_opportunity"):
+        donors_desc = ", ".join(f"{tid}({pareto['win_counts'][tid]} shapes)" for tid in pareto["donor_trials"][:4])
+        agg_s = f", agg={pareto['grafted_aggregate']:.3f}x" if pareto.get("grafted_aggregate") else ""
+        lines.append(
+            f"\nCROSS-BRANCH PER-SHAPE GRAFTING OPPORTUNITY: combining per-shape winners [{donors_desc}] "
+            f"reaches theoretical ceiling geomean={pareto['grafted_geomean']:.3f}x{agg_s} "
+            f"(+{(pareto['gain_ratio'] - 1.0) * 100.0:.1f}% over best single `{pareto['best_single_trial']}`={pareto['best_single_geomean']:.3f}x). "
+            "You may set `donor_ids` on an expansion to graft shape-dispatched kernels from multiple branches:"
+        )
+        for cid in sorted(pareto["cases"].keys()):
+            c = pareto["cases"][cid]
+            lines.append(
+                f"  - {cid}: winner=`{c['trial_id']}` ({c['speedup_vs_baseline']:.3f}x, {c['candidate_ms']:.4f}ms)"
+            )
     return "\n".join(lines)
 
 
@@ -201,6 +288,7 @@ def _controller_propose_llm(
     hardware_telemetry: bool = True,
     plateau_rounds: int = 0,
     plateau_breakout_rounds: int = 2,
+    active_directions: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Ask the LLM controller to inspect the archive and choose (parent, direction) pairs."""
     n_want = min(batch_size, remaining_budget)
@@ -276,6 +364,14 @@ def _controller_propose_llm(
             "warp-shuffle reductions, or a new fusion/scheduling structure)."
         )
 
+    active_block = ""
+    if active_directions:
+        active_lines = "\n".join(f"  - {d[:140]}" for d in active_directions[:8])
+        active_block = (
+            "Currently in-flight child directions (do NOT duplicate these — propose genuinely complementary directions):\n"
+            f"{active_lines}\n\n"
+        )
+
     user_prompt = (
         f"Task: `{contract.task_id}` — {contract.name}\n"
         f"{hw_line}"
@@ -286,6 +382,7 @@ def _controller_propose_llm(
         f"AND |mean_drift| <= {contract.budget.max_abs_mean_drift}. "
         f"IMPORTANT: Whenever a trial shows ok=1 and robust=ROBUST, it ALREADY PASSED all numerical & drift gates "
         f"(do NOT waste trials reducing already-passing BF16/FP16 rounding error; focus strictly on latency/bandwidth/occupancy optimization).\n"
+        f"{active_block}"
         f"Problem specification summary:\n{problem_spec_summary}\n\n"
         f"Current lineage archive (read-only view):\n{summary}"
         f"{playbook_note}\n\n"
@@ -297,6 +394,7 @@ def _controller_propose_llm(
         '  "expansions": [\n'
         "    {\n"
         '      "parent_id": "baseline or an existing trial_id",\n'
+        '      "donor_ids": ["optional trial_id(s) to graft shape-specialized code from, else empty"],\n'
         '      "direction": "concise concrete optimization direction",\n'
         '      "hypothesis": "expected bottleneck reduction and why",\n'
         '      "expected_bound_check": "why this design improves the limiting bound vs current best",\n'
@@ -331,9 +429,19 @@ def _controller_propose_llm(
         pid = str(item.get("parent_id") or "baseline")
         if pid not in valid_ids:
             pid = "baseline"
+        raw_donors = item.get("donor_ids") or []
+        donor_ids: list[str] = []
+        if isinstance(raw_donors, list):
+            for d in raw_donors:
+                ds = str(d).strip()
+                if ds and ds in valid_ids and ds != pid and ds != "baseline" and ds not in donor_ids:
+                    donor_ids.append(ds)
+                if len(donor_ids) >= 3:
+                    break
         cleaned.append(
             {
                 "parent_id": pid,
+                "donor_ids": donor_ids,
                 "direction": str(item.get("direction") or "Triton fused kernel optimization"),
                 "hypothesis": str(item.get("hypothesis") or "Reduce HBM traffic and kernel launch overhead."),
                 "mechanism_tags": [str(x) for x in (item.get("mechanism_tags") or [])],
@@ -344,6 +452,7 @@ def _controller_propose_llm(
         cleaned.append(
             {
                 "parent_id": "baseline",
+                "donor_ids": [],
                 "direction": "Single-pass fused Triton kernel with FP32 accumulation and masked vector loads",
                 "hypothesis": "Eliminate intermediate HBM writes and fuse elementwise + reduction ops.",
                 "mechanism_tags": ["triton_jit", "single_pass_fusion", "fp32_accumulation"],
@@ -497,6 +606,7 @@ def _generate_child_candidate(
     hardware_telemetry: bool = True,
     repair_error: str = "",
     previous_attempt_code: str = "",
+    donor_contexts: list[dict[str, Any]] | None = None,
 ) -> str:
     """Generate a complete Python kernel file for one child direction, with pre-GPU static self-repair."""
     parent_code = parent_path.read_text(encoding="utf-8")
@@ -512,6 +622,21 @@ def _generate_child_candidate(
         )
 
     pb_section = f"\n\n{playbook_prompt}\n" if (playbook_prompt and playbook_mode in ("prior", "optional")) else ""
+    donor_section = ""
+    if donor_contexts:
+        d_parts = [
+            "\n\nCROSS-BRANCH GRAFTING DONORS (combine winning per-shape kernels / mechanisms cleanly via deterministic shape dispatch; "
+            "avoid symbol collisions between C++/Triton helpers):"
+        ]
+        per_donor_budget = max(6000, 18000 // max(1, len(donor_contexts)))
+        for dc in donor_contexts[:3]:
+            d_code = str(dc.get("code") or "")
+            if len(d_code) > per_donor_budget:
+                d_code = d_code[: per_donor_budget - 120] + "\n# ... (donor truncated) ..."
+            d_parts.append(
+                f"Donor `{dc['trial_id']}` ({dc.get('note', '')}):\n```python\n{d_code}\n```"
+            )
+        donor_section = "\n".join(d_parts) + "\n"
 
     hw_role = (
         "You are an expert NVIDIA Blackwell (B300 / sm_103) GPU kernel engineer writing PyTorch + Triton or native CUDA C++ (`torch.utils.cpp_extension.load_inline`) Python modules.\n"
@@ -538,11 +663,11 @@ def _generate_child_candidate(
     if repair_error:
         attempt_snip = previous_attempt_code[:18000] if previous_attempt_code else ""
         repair_section = (
-            "\n\n!! COMPILE / JIT SELF-REPAIR REQUIRED !!\n"
-            "Your previous attempt failed to compile/import with this exact diagnostic:\n"
+            "\n\n!! COMPILE / JIT SELF-REPAIR REQUIRED (INNER LOOP) !!\n"
+            "Your previous attempt failed verification with this exact diagnostic:\n"
             f"```\n{repair_error[:3500]}\n```\n"
             + (f"Previous attempt:\n```python\n{attempt_snip}\n```\n" if attempt_snip else "")
-            + "Fix ONLY the root cause of the compile/JIT/API error while preserving the optimization direction and public entry signature.\n"
+            + "Fix the root cause of the compile/JIT/runtime/numerical/anti-cheat error while preserving the optimization direction and public entry signature.\n"
         )
 
     user_prompt = (
@@ -551,6 +676,7 @@ def _generate_child_candidate(
         f"Source parent: `{parent_id}` ({parent_metrics_note})\n{parent_context}\n\n"
         f"Assigned optimization direction: {direction}\n"
         f"Hypothesis: {hypothesis}\n"
+        f"{donor_section}"
         f"{pb_section}\n"
         f"{repair_section}"
         f"Write the complete improved Python implementation exporting `{contract.public_entry_symbol}`. "
@@ -583,16 +709,85 @@ def _generate_child_candidate(
     return code
 
 
-def _invoke_evaluator(evaluator: EvalCallable, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Call evaluator while gracefully handling custom/mock callables that omit gate_profile."""
-    import inspect
+def _evaluator_supports_kwarg(evaluator: EvalCallable, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(evaluator)
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return True
+    return kwarg_name in sig.parameters
 
-    sig = inspect.signature(evaluator)
+
+def _invoke_evaluator(evaluator: EvalCallable, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Call evaluator while gracefully filtering optional kwargs unsupported by custom/mock callables."""
+    try:
+        sig = inspect.signature(evaluator)
+    except (TypeError, ValueError):
+        return evaluator(**kwargs)
     accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    if accepts_var_kw or "gate_profile" in sig.parameters:
+    if accepts_var_kw:
         return evaluator(**kwargs)
     filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
     return evaluator(**filtered)
+
+
+def _is_repairable_screen_failure(eval_res: dict[str, Any]) -> bool:
+    """Return True when a fast-screen failure has actionable diagnostics for multi-turn child repair."""
+    if eval_res.get("correct") and eval_res.get("anti_cheat_pass", True):
+        return False
+    if _is_repairable_compile_or_jit_failure(eval_res):
+        return True
+    fcat = str(eval_res.get("failure_category") or "").lower()
+    return fcat in (
+        "numerical_accuracy",
+        "runtime_or_shape",
+        "runtime_exception",
+        "runtime_error",
+        "anti_cheat",
+        "anti_cheat_runtime",
+        "determinism",
+    )
+
+
+def _format_repair_diagnostic(eval_res: dict[str, Any]) -> str:
+    parts: list[str] = []
+    cat = eval_res.get("failure_category") or eval_res.get("status")
+    if cat:
+        parts.append(f"category={cat}")
+    if eval_res.get("failure_summary"):
+        parts.append(f"summary={eval_res['failure_summary']}")
+    if eval_res.get("traceback"):
+        parts.append(f"traceback:\n{str(eval_res['traceback'])[-1800:]}")
+    return "\n".join(parts) or "unknown evaluation failure"
+
+
+def _build_donor_contexts(
+    archive: RunArchive,
+    donor_ids: list[str],
+    parent_rows: dict[str, dict[str, Any]],
+    pareto_cache: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    contexts: list[dict[str, Any]] = []
+    pareto_cases = (pareto_cache or {}).get("cases") or {}
+    for did in donor_ids[:3]:
+        drow = parent_rows.get(did)
+        if not drow:
+            rows = archive.query_readonly("SELECT * FROM v_scored_trials WHERE trial_id = ? LIMIT 1", (did,))
+            drow = rows[0] if rows else None
+        if not drow:
+            continue
+        dpath = Path(drow["source_path"])
+        if not dpath.exists():
+            continue
+        won_cases = [cid for cid, c in sorted(pareto_cases.items()) if c.get("trial_id") == did]
+        won_str = f", fastest on {won_cases}" if won_cases else ""
+        note = (
+            f"geomean={drow.get('geomean_speedup_vs_baseline')}, "
+            f"dir={str(drow.get('direction') or '')[:90]}{won_str}"
+        )
+        contexts.append({"trial_id": did, "note": note, "code": dpath.read_text(encoding="utf-8")})
+    return contexts
 
 
 def run_search_campaign(
@@ -621,6 +816,10 @@ def run_search_campaign(
     suppress_high_hurt: bool = True,
     on_round_complete: Callable[[int, dict[str, Any]], None] | None = None,
     entry_probe: EntryProbeCallable | None = None,
+    streaming_slots: bool = True,
+    child_max_inner_turns: int = 3,
+    fast_screen_enabled: bool = True,
+    robustness_on_best_only: bool = False,
 ) -> dict[str, Any]:
     """Run or warm-resume a kernel optimization campaign until max_trials is reached."""
     if gate_profile not in ("strict", "naive"):
@@ -633,6 +832,10 @@ def run_search_campaign(
     # Single-chain greedy enforces parallel=1 and no code-tree branching
     effective_parallel = 1 if controller_type == "greedy" else max(1, int(parallel_children))
     effective_auto_promote = bool(auto_promote and gate_profile == "strict")
+    effective_streaming = bool(streaming_slots and controller_type == "llm" and effective_parallel > 1)
+    effective_inner_turns = max(1, int(child_max_inner_turns)) if compile_self_repair else 1
+    evaluator_has_screen_only = _evaluator_supports_kwarg(evaluator, "screen_only")
+    effective_fast_screen = bool(fast_screen_enabled and compile_self_repair and effective_inner_turns > 1 and evaluator_has_screen_only)
     effective_entry_probe = entry_probe
     if effective_entry_probe is None:
         probe_fn = getattr(evaluator, "probe_entry", None)
@@ -740,12 +943,16 @@ def run_search_campaign(
     archive.record_trace(
         "campaign",
         "config",
-        f"controller={controller_type} gate={gate_profile} hw_tel={hardware_telemetry} parallel={effective_parallel}",
+        f"controller={controller_type} gate={gate_profile} hw_tel={hardware_telemetry} parallel={effective_parallel} streaming={effective_streaming} inner_turns={effective_inner_turns}",
         {
             "controller_type": controller_type,
             "gate_profile": gate_profile,
             "hardware_telemetry": hardware_telemetry,
             "parallel_children": effective_parallel,
+            "streaming_slots": effective_streaming,
+            "child_max_inner_turns": effective_inner_turns,
+            "fast_screen_enabled": effective_fast_screen,
+            "robustness_on_best_only": bool(robustness_on_best_only),
             "max_trials": max_trials,
             "playbook_mode": playbook_mode,
             "playbook_filter": playbook_filter,
@@ -769,6 +976,10 @@ def run_search_campaign(
     dedup_hits = 0
     compile_repairs_used = 0
     compile_repairs_succeeded = 0
+    fast_screens_run = 0
+    inner_repairs_used = 0
+    inner_repairs_succeeded = 0
+    graft_trials = 0
     consecutive_no_progress_rounds = 0
     plateau_rounds = 0
     max_dedup_retries = max(4, max_trials)
@@ -779,57 +990,393 @@ def run_search_campaign(
     if prev_best_rows and prev_best_rows[0]["geomean_speedup_vs_baseline"]:
         running_best = max(1.0, float(prev_best_rows[0]["geomean_speedup_vs_baseline"]))
 
-    while completed_trials < max_trials:
-        if dedup_hits >= max_dedup_retries and consecutive_no_progress_rounds >= 3:
-            archive.record_trace(
-                "campaign",
-                "dedup_retry_cap_reached",
-                f"Stopped early after {dedup_hits} dedup hits and {consecutive_no_progress_rounds} empty rounds.",
-                {"dedup_hits": dedup_hits, "completed_trials": completed_trials},
-            )
-            break
+    archive_lock = threading.Lock()
 
-        round_idx += 1
-        remaining = max_trials - completed_trials
-        in_plateau = plateau_breakout_rounds > 0 and plateau_rounds >= plateau_breakout_rounds
-        round_playbook_prompt = hw_only_prompt if (in_plateau and playbook_mode == "prior" and playbook_filter == "all") else playbook_prompt
+    def _current_round_playbook() -> str:
+        in_plat = plateau_breakout_rounds > 0 and plateau_rounds >= plateau_breakout_rounds
+        return hw_only_prompt if (in_plat and playbook_mode == "prior" and playbook_filter == "all") else playbook_prompt
 
-        if controller_type == "greedy":
-            expansions = _controller_propose_greedy(
-                llm=llm,
-                archive=archive,
-                contract=contract,
-                problem_spec_summary=spec_summary,
-                gate_profile=gate_profile,
-            )
-        elif controller_type == "ucb":
-            expansions = _controller_propose_ucb(archive, effective_parallel, remaining)
-        else:
-            expansions = _controller_propose_llm(
-                llm=llm,
-                archive=archive,
-                contract=contract,
-                problem_spec_summary=spec_summary,
-                playbook_prompt=round_playbook_prompt,
-                playbook_mode=playbook_mode,
-                batch_size=effective_parallel,
-                remaining_budget=remaining,
-                hardware_telemetry=hardware_telemetry,
-                plateau_rounds=plateau_rounds,
-                plateau_breakout_rounds=plateau_breakout_rounds,
-            )
+    def _resolve_rel_src(rel_parent_id: str) -> Path:
+        if rel_parent_id == "baseline":
+            return baseline_src
+        rrow = archive.query_readonly("SELECT sealed_source_path FROM releases WHERE version_id = ?", (rel_parent_id,))
+        return Path(rrow[0]["sealed_source_path"]) if rrow else baseline_src
 
+    def _eval_trial_with_inner_loop(
+        exp_i: dict[str, Any],
+        trec_i: dict[str, Any],
+        rel_src_i: Path,
+        parent_rows_snap: dict[str, dict[str, Any]],
+        donor_ctxs_i: list[dict[str, Any]],
+        pb_prompt_i: str,
+        running_best_hint: float,
+    ) -> dict[str, Any]:
+        """Evaluate one registered trial with optional multi-turn fast-screen inner repair loop."""
+        tid_i = trec_i["trial_id"]
+        cand_path_i = Path(trec_i["source_path"])
+        prow_i = parent_rows_snap.get(exp_i["parent_id"]) or parent_rows_snap.get("baseline")
+        p_path_i = Path(prow_i["source_path"]) if prow_i else baseline_src
+        p_note_i = (
+            f"speedup={prow_i.get('geomean_speedup_vs_baseline')}, "
+            f"median_ms={prow_i.get('median_latency_ms')}, robust={prow_i.get('robust_verdict')}"
+            if prow_i
+            else "baseline"
+        )
+        screens_done = 0
+        inner_repairs = 0
+        inner_repaired_ok = False
+        post_full_repaired = False
+        donor_note = f", donors={exp_i.get('donor_ids')}" if exp_i.get("donor_ids") else ""
         if verbose:
-            print(f"[cklab:{run_id}] Round {round_idx}: dispatching {len(expansions)} child(ren)", flush=True)
+            print(
+                f"[cklab:{run_id}] Evaluating {tid_i} (parent={exp_i['parent_id']}{donor_note}): "
+                f"{exp_i['direction'][:70]}",
+                flush=True,
+            )
 
-        parent_rows = {
-            r["trial_id"]: r
-            for r in archive.query_readonly("SELECT * FROM v_scored_trials")
+        screen_failed_terminal: dict[str, Any] | None = None
+        if effective_fast_screen:
+            for turn in range(effective_inner_turns):
+                screens_done += 1
+                screen_res = _invoke_evaluator(
+                    evaluator,
+                    {
+                        "task_spec_path": spec_path,
+                        "baseline_source_path": baseline_src,
+                        "candidate_source_path": cand_path_i,
+                        "public_entry_symbol": contract.public_entry_symbol,
+                        "budget": contract.budget,
+                        "warmup": 1,
+                        "iters": 1,
+                        "run_robustness": False,
+                        "is_baseline_self": False,
+                        "release_parent_source_path": None,
+                        "gate_profile": gate_profile,
+                        "screen_only": True,
+                    },
+                )
+                if screen_res.get("correct") and screen_res.get("anti_cheat_pass", True):
+                    if inner_repairs > 0:
+                        inner_repaired_ok = True
+                    break
+                can_retry = (turn + 1 < effective_inner_turns) and _is_repairable_screen_failure(screen_res)
+                if not can_retry:
+                    screen_failed_terminal = screen_res
+                    break
+                inner_repairs += 1
+                prev_code_i = cand_path_i.read_text(encoding="utf-8") if cand_path_i.exists() else ""
+                err_diag = _format_repair_diagnostic(screen_res)
+                if verbose:
+                    print(
+                        f"[cklab:{run_id}] {tid_i} fast-screen turn {turn + 1}/{effective_inner_turns} failed "
+                        f"({screen_res.get('failure_category')}); repairing...",
+                        flush=True,
+                    )
+                try:
+                    fixed_code_i = _generate_child_candidate(
+                        llm=llm,
+                        contract=contract,
+                        problem_spec_text=spec_text,
+                        parent_id=exp_i["parent_id"],
+                        parent_path=p_path_i,
+                        parent_metrics_note=p_note_i,
+                        direction=exp_i["direction"],
+                        hypothesis=exp_i["hypothesis"],
+                        playbook_prompt=pb_prompt_i,
+                        playbook_mode=playbook_mode,
+                        gate_profile=gate_profile,
+                        hardware_telemetry=hardware_telemetry,
+                        repair_error=err_diag,
+                        previous_attempt_code=prev_code_i,
+                        donor_contexts=donor_ctxs_i,
+                    )
+                    if fixed_code_i and fixed_code_i.strip() and fixed_code_i.strip() != prev_code_i.strip():
+                        with archive_lock:
+                            archive.update_trial_source(
+                                tid_i,
+                                fixed_code_i,
+                                reason=f"inner_screen_repair_turn_{turn + 1}",
+                            )
+                    else:
+                        screen_failed_terminal = screen_res
+                        break
+                except Exception as exc:
+                    with archive_lock:
+                        archive.record_trace(
+                            "child",
+                            "inner_repair_error",
+                            str(exc)[:200],
+                            {"trial_id": tid_i, "turn": turn + 1, "error": str(exc)},
+                            trial_id=tid_i,
+                        )
+                    screen_failed_terminal = screen_res
+                    break
+
+        if screen_failed_terminal is not None:
+            return {
+                "exp": exp_i,
+                "trec": trec_i,
+                "eval_res": screen_failed_terminal,
+                "elapsed_wall_s": time.perf_counter() - t_campaign_start,
+                "repaired": inner_repairs > 0,
+                "screens_done": screens_done,
+                "inner_repairs": inner_repairs,
+                "inner_repaired_ok": False,
+            }
+
+        want_rob_first = (gate_profile == "strict") and (not robustness_on_best_only)
+        eval_res_i = _invoke_evaluator(
+            evaluator,
+            {
+                "task_spec_path": spec_path,
+                "baseline_source_path": baseline_src,
+                "candidate_source_path": cand_path_i,
+                "public_entry_symbol": contract.public_entry_symbol,
+                "budget": contract.budget,
+                "warmup": warmup,
+                "iters": iters,
+                "run_robustness": want_rob_first,
+                "is_baseline_self": False,
+                "release_parent_source_path": rel_src_i,
+                "gate_profile": gate_profile,
+            },
+        )
+
+        if compile_self_repair and (not inner_repairs) and _is_repairable_compile_or_jit_failure(eval_res_i):
+            post_full_repaired = True
+            prev_code_i = cand_path_i.read_text(encoding="utf-8") if cand_path_i.exists() else ""
+            err_diag = _format_repair_diagnostic(eval_res_i)
+            if verbose:
+                print(f"[cklab:{run_id}] {tid_i} hit compile/JIT error; running 1x self-repair...", flush=True)
+            try:
+                fixed_code_i = _generate_child_candidate(
+                    llm=llm,
+                    contract=contract,
+                    problem_spec_text=spec_text,
+                    parent_id=exp_i["parent_id"],
+                    parent_path=p_path_i,
+                    parent_metrics_note=p_note_i,
+                    direction=exp_i["direction"],
+                    hypothesis=exp_i["hypothesis"],
+                    playbook_prompt=pb_prompt_i,
+                    playbook_mode=playbook_mode,
+                    gate_profile=gate_profile,
+                    hardware_telemetry=hardware_telemetry,
+                    repair_error=err_diag,
+                    previous_attempt_code=prev_code_i,
+                    donor_contexts=donor_ctxs_i,
+                )
+                if fixed_code_i and fixed_code_i.strip() and fixed_code_i.strip() != prev_code_i.strip():
+                    with archive_lock:
+                        archive.update_trial_source(tid_i, fixed_code_i, reason="compile_self_repair")
+                    eval_res_i = _invoke_evaluator(
+                        evaluator,
+                        {
+                            "task_spec_path": spec_path,
+                            "baseline_source_path": baseline_src,
+                            "candidate_source_path": cand_path_i,
+                            "public_entry_symbol": contract.public_entry_symbol,
+                            "budget": contract.budget,
+                            "warmup": warmup,
+                            "iters": iters,
+                            "run_robustness": want_rob_first,
+                            "is_baseline_self": False,
+                            "release_parent_source_path": rel_src_i,
+                            "gate_profile": gate_profile,
+                        },
+                    )
+            except Exception as exc:
+                with archive_lock:
+                    archive.record_trace(
+                        "child",
+                        "compile_repair_error",
+                        str(exc)[:200],
+                        {"trial_id": tid_i, "error": str(exc)},
+                        trial_id=tid_i,
+                    )
+
+        if (
+            robustness_on_best_only
+            and gate_profile == "strict"
+            and eval_res_i.get("correct")
+            and eval_res_i.get("anti_cheat_pass", True)
+            and eval_res_i.get("robust_verdict") != "ROBUST"
+            and eval_res_i.get("geomean_speedup_vs_baseline") is not None
+            and float(eval_res_i["geomean_speedup_vs_baseline"]) >= running_best_hint * 0.98
+        ):
+            if verbose:
+                print(
+                    f"[cklab:{run_id}] {tid_i} reached {float(eval_res_i['geomean_speedup_vs_baseline']):.3f}x "
+                    f"(>=98% of best {running_best_hint:.3f}x); running strict robustness qualification...",
+                    flush=True,
+                )
+            eval_res_i = _invoke_evaluator(
+                evaluator,
+                {
+                    "task_spec_path": spec_path,
+                    "baseline_source_path": baseline_src,
+                    "candidate_source_path": cand_path_i,
+                    "public_entry_symbol": contract.public_entry_symbol,
+                    "budget": contract.budget,
+                    "warmup": warmup,
+                    "iters": iters,
+                    "run_robustness": True,
+                    "is_baseline_self": False,
+                    "release_parent_source_path": rel_src_i,
+                    "gate_profile": gate_profile,
+                },
+            )
+
+        return {
+            "exp": exp_i,
+            "trec": trec_i,
+            "eval_res": eval_res_i,
+            "elapsed_wall_s": time.perf_counter() - t_campaign_start,
+            "repaired": bool(post_full_repaired or inner_repairs > 0),
+            "screens_done": screens_done,
+            "inner_repairs": inner_repairs,
+            "inner_repaired_ok": bool(inner_repaired_ok and eval_res_i.get("correct")),
         }
 
-        def _gen_one(exp: dict[str, Any]) -> tuple[dict[str, Any], str]:
-            pid = exp["parent_id"]
-            prow = parent_rows[pid]
+    def _commit_evaluated_trial(
+        res_bundle: dict[str, Any],
+        parent_rows_snap: dict[str, dict[str, Any]],
+    ) -> None:
+        nonlocal completed_trials, compile_repairs_used, compile_repairs_succeeded
+        nonlocal fast_screens_run, inner_repairs_used, inner_repairs_succeeded
+        nonlocal running_best
+
+        exp = res_bundle["exp"]
+        trec = res_bundle["trec"]
+        eval_res = res_bundle["eval_res"]
+        elapsed_wall_s = float(res_bundle["elapsed_wall_s"])
+        repaired = bool(res_bundle["repaired"])
+        screens_done = int(res_bundle.get("screens_done") or 0)
+        n_inner = int(res_bundle.get("inner_repairs") or 0)
+        inner_ok = bool(res_bundle.get("inner_repaired_ok"))
+
+        tid = trec["trial_id"]
+        completed_trials += 1
+        fast_screens_run += screens_done
+        inner_repairs_used += n_inner
+        if inner_ok:
+            inner_repairs_succeeded += 1
+        eval_res["elapsed_wall_s"] = round(elapsed_wall_s, 3)
+        if repaired:
+            compile_repairs_used += 1
+            if eval_res.get("correct"):
+                compile_repairs_succeeded += 1
+            archive.record_trace(
+                "child",
+                "compile_self_repair",
+                f"{tid} repaired (inner_repairs={n_inner}) -> correct={eval_res.get('correct')}",
+                {
+                    "trial_id": tid,
+                    "succeeded": bool(eval_res.get("correct")),
+                    "inner_repairs": n_inner,
+                    "screens_done": screens_done,
+                    "failure_category": eval_res.get("failure_category"),
+                },
+                trial_id=tid,
+            )
+
+        p_row = parent_rows_snap.get(exp["parent_id"])
+        p_spd = float(p_row["geomean_speedup_vs_baseline"]) if (p_row and p_row.get("geomean_speedup_vs_baseline")) else 1.0
+        c_spd = eval_res.get("geomean_speedup_vs_baseline")
+        if c_spd is not None and p_spd > 0:
+            eval_res["geomean_speedup_vs_source_parent"] = float(c_spd) / p_spd
+
+        stage = "qualification" if (eval_res.get("correct") and eval_res.get("robust_verdict") == "ROBUST") else "screen"
+        ev = archive.record_execution(tid, eval_res, stage=stage)
+
+        if ev["correct"] and ev["anti_cheat_pass"] and ev["robust_verdict"] != "NOT_ROBUST" and c_spd is not None:
+            running_best = max(running_best, float(c_spd))
+        pt = {
+            "trial_index": completed_trials,
+            "trial_id": tid,
+            "elapsed_wall_s": round(elapsed_wall_s, 3),
+            "trial_speedup": round(float(c_spd), 4) if c_spd is not None else None,
+            "best_speedup": round(running_best, 4),
+            "correct": bool(ev["correct"]),
+            "robust_verdict": ev["robust_verdict"],
+        }
+        best_curve_by_trial.append(pt)
+        best_curve_by_wall_s.append({"elapsed_wall_s": pt["elapsed_wall_s"], "best_speedup": pt["best_speedup"], "trial_id": tid})
+        archive.record_trace("trial", "wall_checkpoint", f"{tid} best={running_best:.3f}x @ {elapsed_wall_s:.1f}s", pt, trial_id=tid)
+
+        if verbose:
+            spd_s = f"{c_spd:.3f}x" if c_spd is not None else "FAIL"
+            scr_s = f", screens={screens_done}, repairs={n_inner}" if screens_done else ""
+            print(
+                f"[cklab:{run_id}] {tid} -> {ev['status']} correct={ev['correct']} "
+                f"robust={ev['robust_verdict']} speedup={spd_s} "
+                f"(prelock={eval_res.get('prelock_cpu_time_s', 0):.2f}s, "
+                f"compile={eval_res.get('compile_time_s', 0):.1f}s, "
+                f"gpu_lock={eval_res.get('gpu_lock_time_s', 0):.1f}s, wall={elapsed_wall_s:.1f}s{scr_s})"
+                + (f" err={ev['failure_summary']}" if not ev["correct"] else ""),
+                flush=True,
+            )
+
+        if playbook is not None and (not playbook_readonly) and exp.get("cited_card_ids"):
+            valid_card_ids = {c["card_id"] for grp in retrieved_cards.values() for c in grp}
+            for cid in exp["cited_card_ids"]:
+                if cid not in valid_card_ids:
+                    continue
+                spd_vs_p = eval_res.get("geomean_speedup_vs_source_parent")
+                if ev["correct"] and ev["anti_cheat_pass"] and ev["robust_verdict"] != "NOT_ROBUST" and spd_vs_p and spd_vs_p >= 1.03:
+                    outcome = "helped"
+                elif (not ev["correct"]) or (not ev["anti_cheat_pass"]) or ev["robust_verdict"] == "NOT_ROBUST" or (spd_vs_p is not None and spd_vs_p < 0.97):
+                    outcome = "hurt"
+                else:
+                    outcome = "neutral"
+                playbook.record_usage(
+                    card_id=cid,
+                    target_run_id=run_id,
+                    target_task_id=contract.task_id,
+                    target_trial_id=tid,
+                    outcome=outcome,
+                    measured_speedup_vs_parent=spd_vs_p,
+                    measured_speedup_vs_baseline=c_spd,
+                    notes=exp["direction"][:140],
+                )
+
+        if effective_auto_promote and ev["correct"] and ev["anti_cheat_pass"] and ev["robust_verdict"] == "ROBUST":
+            promo = promote_trial_to_release(
+                archive=archive,
+                trial_id=tid,
+                mechanism_summary=f"{exp['direction']} | {exp['hypothesis']}",
+                exec_id=ev["exec_id"],
+                entry_probe=effective_entry_probe,
+            )
+            if promo.get("promoted") and verbose:
+                print(
+                    f"[cklab:{run_id}] PROMOTED {tid} -> {promo['version_id']} "
+                    f"(speedup={promo['speedup_vs_baseline']:.3f}x vs baseline, "
+                    f"{promo['speedup_vs_release_parent']:.3f}x vs release parent)",
+                    flush=True,
+                )
+            elif (not promo.get("promoted")) and promo.get("stage") == "activation_failed_rolled_back" and verbose:
+                print(
+                    f"[cklab:{run_id}] PROMOTION ROLLED BACK {tid} -> {promo.get('version_id')}: "
+                    f"{_compact_error_head_tail(str(promo.get('entry_check') or ''), 220)}",
+                    flush=True,
+                )
+
+    if effective_streaming:
+        in_flight: dict[concurrent.futures.Future[dict[str, Any]], dict[str, Any]] = {}
+        reserved_trials = completed_trials
+        trials_since_gain = 0
+        best_at_gain_mark = running_best
+
+        def _run_streaming_slot(
+            exp_i: dict[str, Any],
+            parent_rows_snap: dict[str, dict[str, Any]],
+            donor_ctxs_i: list[dict[str, Any]],
+            pb_prompt_i: str,
+            running_best_hint: float,
+        ) -> dict[str, Any]:
+            pid = exp_i["parent_id"]
+            prow = parent_rows_snap.get(pid) or parent_rows_snap["baseline"]
             p_note = (
                 f"speedup={prow.get('geomean_speedup_vs_baseline')}, "
                 f"median_ms={prow.get('median_latency_ms')}, "
@@ -843,284 +1390,382 @@ def run_search_campaign(
                 parent_id=pid,
                 parent_path=Path(prow["source_path"]),
                 parent_metrics_note=p_note,
-                direction=exp["direction"],
-                hypothesis=exp["hypothesis"],
-                playbook_prompt=round_playbook_prompt,
+                direction=exp_i["direction"],
+                hypothesis=exp_i["hypothesis"],
+                playbook_prompt=pb_prompt_i,
                 playbook_mode=playbook_mode,
                 gate_profile=gate_profile,
                 hardware_telemetry=hardware_telemetry,
+                donor_contexts=donor_ctxs_i,
             )
-            return exp, code
+            with archive_lock:
+                if dedup_enabled:
+                    dup = archive.find_duplicate_code_trial(code)
+                    if dup is not None:
+                        return {"dedup_match": dup["trial_id"], "exp": exp_i}
+                mtags = infer_mechanism_tags(code, exp_i.get("mechanism_tags"))
+                if exp_i.get("donor_ids") and "cross_branch_graft" not in mtags:
+                    mtags.append("cross_branch_graft")
+                trec = archive.register_trial(
+                    code=code,
+                    source_parent_id=exp_i["parent_id"],
+                    direction=exp_i["direction"],
+                    hypothesis=exp_i["hypothesis"],
+                    mechanism_tags=mtags,
+                    donor_ids=exp_i.get("donor_ids") or [],
+                    cited_card_ids=exp_i.get("cited_card_ids") or [],
+                )
+                rel_src = _resolve_rel_src(trec["release_comparison_parent_id"])
+            return _eval_trial_with_inner_loop(
+                exp_i=exp_i,
+                trec_i=trec,
+                rel_src_i=rel_src,
+                parent_rows_snap=parent_rows_snap,
+                donor_ctxs_i=donor_ctxs_i,
+                pb_prompt_i=pb_prompt_i,
+                running_best_hint=running_best_hint,
+            )
 
-        generated: list[tuple[dict[str, Any], str]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(expansions))) as pool:
-            futs = [pool.submit(_gen_one, exp) for exp in expansions]
-            for fut in concurrent.futures.as_completed(futs):
-                try:
-                    generated.append(fut.result())
-                except Exception as exc:
-                    archive.record_trace("child", "generation_error", str(exc)[:200], {"error": str(exc)})
-                    if verbose:
-                        print(f"[cklab:{run_id}] Child generation error: {exc}", flush=True)
-
-        # Register non-duplicate trials first so we can dispatch evaluations concurrently
-        # (enabling true Stage-1 CPU prelock overlap on multi-slot GPU workers).
-        round_batch: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
-        for exp, code in generated:
-            if completed_trials + len(round_batch) >= max_trials:
-                break
-            if dedup_enabled and controller_type != "greedy":
-                dup = archive.find_duplicate_code_trial(code)
-                if dup is not None:
-                    dedup_hits += 1
-                    archive.record_trace(
-                        "child",
-                        "dedup_hit",
-                        f"Duplicate code matched {dup['trial_id']}; skipped GPU re-eval (not charged to trial budget).",
-                        {
-                            "matched_trial_id": dup["trial_id"],
-                            "direction": exp["direction"],
-                            "dedup_hits": dedup_hits,
-                        },
+        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_parallel) as slot_pool:
+            while completed_trials < max_trials:
+                slots_needed = min(effective_parallel - len(in_flight), max_trials - reserved_trials)
+                if slots_needed > 0:
+                    if dedup_hits >= max_dedup_retries and consecutive_no_progress_rounds >= 3:
+                        if in_flight:
+                            slots_needed = 0
+                        else:
+                            archive.record_trace(
+                                "campaign",
+                                "dedup_retry_cap_reached",
+                                f"Stopped early after {dedup_hits} dedup hits and {consecutive_no_progress_rounds} empty refills.",
+                                {"dedup_hits": dedup_hits, "completed_trials": completed_trials},
+                            )
+                            break
+                if slots_needed > 0:
+                    round_idx += 1
+                    pb_prompt_now = _current_round_playbook()
+                    active_dirs = [meta_d["exp"]["direction"] for meta_d in in_flight.values()]
+                    with archive_lock:
+                        parent_rows_snap = {
+                            r["trial_id"]: r
+                            for r in archive.query_readonly("SELECT * FROM v_scored_trials")
+                        }
+                        pareto_snap = _compute_per_shape_pareto(archive)
+                    expansions = _controller_propose_llm(
+                        llm=llm,
+                        archive=archive,
+                        contract=contract,
+                        problem_spec_summary=spec_summary,
+                        playbook_prompt=pb_prompt_now,
+                        playbook_mode=playbook_mode,
+                        batch_size=slots_needed,
+                        remaining_budget=max_trials - reserved_trials,
+                        hardware_telemetry=hardware_telemetry,
+                        plateau_rounds=plateau_rounds,
+                        plateau_breakout_rounds=plateau_breakout_rounds,
+                        active_directions=active_dirs,
                     )
                     if verbose:
                         print(
-                            f"[cklab:{run_id}] Dedup hit ({dup['trial_id']}), skipping GPU re-eval "
-                            f"(dedup_hits={dedup_hits}; budget untouched).",
+                            f"[cklab:{run_id}] Streaming wave {round_idx}: filling {len(expansions)} slot(s) "
+                            f"(active={len(in_flight)}/{effective_parallel}, done={completed_trials}/{max_trials})",
                             flush=True,
                         )
-                    continue
+                    for exp_i in expansions[:slots_needed]:
+                        with archive_lock:
+                            donor_ctxs_i = _build_donor_contexts(
+                                archive, exp_i.get("donor_ids") or [], parent_rows_snap, pareto_snap
+                            )
+                        if donor_ctxs_i:
+                            graft_trials += 1
+                        reserved_trials += 1
+                        fut = slot_pool.submit(
+                            _run_streaming_slot,
+                            exp_i,
+                            parent_rows_snap,
+                            donor_ctxs_i,
+                            pb_prompt_now,
+                            running_best,
+                        )
+                        in_flight[fut] = {"exp": exp_i, "parent_rows": parent_rows_snap}
 
-            mtags = infer_mechanism_tags(code, exp.get("mechanism_tags"))
-            trec = archive.register_trial(
-                code=code,
-                source_parent_id=exp["parent_id"],
-                direction=exp["direction"],
-                hypothesis=exp["hypothesis"],
-                mechanism_tags=mtags,
-                cited_card_ids=exp.get("cited_card_ids") or [],
-            )
-            rel_parent_id = trec["release_comparison_parent_id"]
-            if rel_parent_id == "baseline":
-                rel_src = baseline_src
-            else:
-                rrow = archive.query_readonly("SELECT sealed_source_path FROM releases WHERE version_id = ?", (rel_parent_id,))
-                rel_src = Path(rrow[0]["sealed_source_path"]) if rrow else baseline_src
-            round_batch.append((exp, trec, rel_src))
+                if not in_flight:
+                    break
 
-        if not round_batch:
-            consecutive_no_progress_rounds += 1
-            if consecutive_no_progress_rounds >= 4:
+                done_set, _ = concurrent.futures.wait(
+                    in_flight.keys(),
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                progressed_any = False
+                for fut in done_set:
+                    slot_meta = in_flight.pop(fut)
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        reserved_trials = max(completed_trials + len(in_flight), reserved_trials - 1)
+                        with archive_lock:
+                            archive.record_trace("child", "generation_error", str(exc)[:200], {"error": str(exc)})
+                        if verbose:
+                            print(f"[cklab:{run_id}] Streaming slot error: {exc}", flush=True)
+                        continue
+
+                    if res.get("dedup_match"):
+                        reserved_trials = max(completed_trials + len(in_flight), reserved_trials - 1)
+                        dedup_hits += 1
+                        with archive_lock:
+                            archive.record_trace(
+                                "child",
+                                "dedup_hit",
+                                f"Duplicate code matched {res['dedup_match']}; skipped GPU re-eval (not charged to trial budget).",
+                                {
+                                    "matched_trial_id": res["dedup_match"],
+                                    "direction": res["exp"]["direction"],
+                                    "dedup_hits": dedup_hits,
+                                },
+                            )
+                        if verbose:
+                            print(
+                                f"[cklab:{run_id}] Dedup hit ({res['dedup_match']}), freeing slot without charging budget "
+                                f"(dedup_hits={dedup_hits}).",
+                                flush=True,
+                            )
+                        continue
+
+                    progressed_any = True
+                    with archive_lock:
+                        _commit_evaluated_trial(res, slot_meta["parent_rows"])
+                    if running_best >= best_at_gain_mark * 1.01:
+                        best_at_gain_mark = running_best
+                        trials_since_gain = 0
+                        plateau_rounds = 0
+                    else:
+                        trials_since_gain += 1
+                        if trials_since_gain >= effective_parallel:
+                            plateau_rounds += 1
+                            trials_since_gain = 0
+
+                if progressed_any:
+                    consecutive_no_progress_rounds = 0
+                    if on_round_complete is not None:
+                        try:
+                            on_round_complete(
+                                completed_trials,
+                                {
+                                    "round": round_idx,
+                                    "completed_trials": completed_trials,
+                                    "max_trials": max_trials,
+                                    "running_best": round(running_best, 4),
+                                    "plateau_rounds": plateau_rounds,
+                                    "streaming": True,
+                                },
+                            )
+                        except Exception as exc:
+                            with archive_lock:
+                                archive.record_trace(
+                                    "campaign", "round_hook_error", str(exc)[:200], {"round": round_idx, "error": str(exc)}
+                                )
+                else:
+                    consecutive_no_progress_rounds += 1
+                    if consecutive_no_progress_rounds >= 4 and not in_flight:
+                        with archive_lock:
+                            archive.record_trace(
+                                "campaign",
+                                "stalled_no_new_trials",
+                                f"Stopping after {consecutive_no_progress_rounds} consecutive empty slot completions.",
+                                {"dedup_hits": dedup_hits, "completed_trials": completed_trials},
+                            )
+                        break
+    else:
+        while completed_trials < max_trials:
+            if dedup_hits >= max_dedup_retries and consecutive_no_progress_rounds >= 3:
                 archive.record_trace(
                     "campaign",
-                    "stalled_no_new_trials",
-                    f"Stopping after {consecutive_no_progress_rounds} consecutive rounds produced 0 new trials.",
+                    "dedup_retry_cap_reached",
+                    f"Stopped early after {dedup_hits} dedup hits and {consecutive_no_progress_rounds} empty rounds.",
                     {"dedup_hits": dedup_hits, "completed_trials": completed_trials},
                 )
                 break
-            continue
-        consecutive_no_progress_rounds = 0
 
-        def _eval_one(
-            item: tuple[dict[str, Any], dict[str, Any], Path],
-        ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], float, bool]:
-            exp_i, trec_i, rel_src_i = item
-            tid_i = trec_i["trial_id"]
-            cand_path_i = Path(trec_i["source_path"])
+            round_idx += 1
+            remaining = max_trials - completed_trials
+            round_playbook_prompt = _current_round_playbook()
+
+            if controller_type == "greedy":
+                expansions = _controller_propose_greedy(
+                    llm=llm,
+                    archive=archive,
+                    contract=contract,
+                    problem_spec_summary=spec_summary,
+                    gate_profile=gate_profile,
+                )
+            elif controller_type == "ucb":
+                expansions = _controller_propose_ucb(archive, effective_parallel, remaining)
+            else:
+                expansions = _controller_propose_llm(
+                    llm=llm,
+                    archive=archive,
+                    contract=contract,
+                    problem_spec_summary=spec_summary,
+                    playbook_prompt=round_playbook_prompt,
+                    playbook_mode=playbook_mode,
+                    batch_size=effective_parallel,
+                    remaining_budget=remaining,
+                    hardware_telemetry=hardware_telemetry,
+                    plateau_rounds=plateau_rounds,
+                    plateau_breakout_rounds=plateau_breakout_rounds,
+                )
+
             if verbose:
-                print(f"[cklab:{run_id}] Evaluating {tid_i} (parent={exp_i['parent_id']}): {exp_i['direction'][:70]}", flush=True)
-            eval_res_i = _invoke_evaluator(
-                evaluator,
-                {
-                    "task_spec_path": spec_path,
-                    "baseline_source_path": baseline_src,
-                    "candidate_source_path": cand_path_i,
-                    "public_entry_symbol": contract.public_entry_symbol,
-                    "budget": contract.budget,
-                    "warmup": warmup,
-                    "iters": iters,
-                    "run_robustness": gate_profile == "strict",
-                    "is_baseline_self": False,
-                    "release_parent_source_path": rel_src_i,
-                    "gate_profile": gate_profile,
-                },
-            )
-            repaired_i = False
-            if compile_self_repair and _is_repairable_compile_or_jit_failure(eval_res_i):
-                repaired_i = True
-                prev_code_i = cand_path_i.read_text(encoding="utf-8") if cand_path_i.exists() else ""
-                err_diag = str(eval_res_i.get("failure_summary") or "")
-                if verbose:
-                    print(f"[cklab:{run_id}] {tid_i} hit compile/JIT error; running 1x self-repair...", flush=True)
-                try:
-                    prow_i = parent_rows.get(exp_i["parent_id"]) or parent_rows.get("baseline")
-                    p_path_i = Path(prow_i["source_path"]) if prow_i else baseline_src
-                    p_note_i = (
-                        f"speedup={prow_i.get('geomean_speedup_vs_baseline')}, "
-                        f"median_ms={prow_i.get('median_latency_ms')}, robust={prow_i.get('robust_verdict')}"
-                        if prow_i
-                        else "baseline"
-                    )
-                    fixed_code_i = _generate_child_candidate(
-                        llm=llm,
-                        contract=contract,
-                        problem_spec_text=spec_text,
-                        parent_id=exp_i["parent_id"],
-                        parent_path=p_path_i,
-                        parent_metrics_note=p_note_i,
-                        direction=exp_i["direction"],
-                        hypothesis=exp_i["hypothesis"],
-                        playbook_prompt=round_playbook_prompt,
-                        playbook_mode=playbook_mode,
-                        gate_profile=gate_profile,
-                        hardware_telemetry=hardware_telemetry,
-                        repair_error=err_diag,
-                        previous_attempt_code=prev_code_i,
-                    )
-                    if fixed_code_i and fixed_code_i.strip() and fixed_code_i.strip() != prev_code_i.strip():
-                        archive.update_trial_source(tid_i, fixed_code_i, reason="compile_self_repair")
-                        eval_res_i = _invoke_evaluator(
-                            evaluator,
+                print(f"[cklab:{run_id}] Round {round_idx}: dispatching {len(expansions)} child(ren)", flush=True)
+
+            parent_rows = {
+                r["trial_id"]: r
+                for r in archive.query_readonly("SELECT * FROM v_scored_trials")
+            }
+            pareto_snap = _compute_per_shape_pareto(archive)
+
+            def _gen_one(exp: dict[str, Any]) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+                pid = exp["parent_id"]
+                prow = parent_rows[pid]
+                p_note = (
+                    f"speedup={prow.get('geomean_speedup_vs_baseline')}, "
+                    f"median_ms={prow.get('median_latency_ms')}, "
+                    f"robust={prow.get('robust_verdict')}, "
+                    f"fail={prow.get('failure_summary')}"
+                )
+                donor_ctxs = _build_donor_contexts(archive, exp.get("donor_ids") or [], parent_rows, pareto_snap)
+                code = _generate_child_candidate(
+                    llm=llm,
+                    contract=contract,
+                    problem_spec_text=spec_text,
+                    parent_id=pid,
+                    parent_path=Path(prow["source_path"]),
+                    parent_metrics_note=p_note,
+                    direction=exp["direction"],
+                    hypothesis=exp["hypothesis"],
+                    playbook_prompt=round_playbook_prompt,
+                    playbook_mode=playbook_mode,
+                    gate_profile=gate_profile,
+                    hardware_telemetry=hardware_telemetry,
+                    donor_contexts=donor_ctxs,
+                )
+                return exp, code, donor_ctxs
+
+            generated: list[tuple[dict[str, Any], str, list[dict[str, Any]]]] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(expansions))) as pool:
+                futs = [pool.submit(_gen_one, exp) for exp in expansions]
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        generated.append(fut.result())
+                    except Exception as exc:
+                        archive.record_trace("child", "generation_error", str(exc)[:200], {"error": str(exc)})
+                        if verbose:
+                            print(f"[cklab:{run_id}] Child generation error: {exc}", flush=True)
+
+            round_batch: list[tuple[dict[str, Any], dict[str, Any], Path, list[dict[str, Any]]]] = []
+            for exp, code, donor_ctxs in generated:
+                if completed_trials + len(round_batch) >= max_trials:
+                    break
+                if dedup_enabled and controller_type != "greedy":
+                    dup = archive.find_duplicate_code_trial(code)
+                    if dup is not None:
+                        dedup_hits += 1
+                        archive.record_trace(
+                            "child",
+                            "dedup_hit",
+                            f"Duplicate code matched {dup['trial_id']}; skipped GPU re-eval (not charged to trial budget).",
                             {
-                                "task_spec_path": spec_path,
-                                "baseline_source_path": baseline_src,
-                                "candidate_source_path": cand_path_i,
-                                "public_entry_symbol": contract.public_entry_symbol,
-                                "budget": contract.budget,
-                                "warmup": warmup,
-                                "iters": iters,
-                                "run_robustness": gate_profile == "strict",
-                                "is_baseline_self": False,
-                                "release_parent_source_path": rel_src_i,
-                                "gate_profile": gate_profile,
+                                "matched_trial_id": dup["trial_id"],
+                                "direction": exp["direction"],
+                                "dedup_hits": dedup_hits,
                             },
                         )
-                except Exception as exc:
-                    archive.record_trace("child", "compile_repair_error", str(exc)[:200], {"trial_id": tid_i, "error": str(exc)}, trial_id=tid_i)
-            return exp_i, trec_i, eval_res_i, time.perf_counter() - t_campaign_start, repaired_i
-
-        # Submit all children in this round concurrently so lock-decoupled GPU workers
-        # can overlap Stage 1 CPU prep across children while serializing GPU lock execution.
-        evaluated_batch: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], float, bool]] = []
-        if len(round_batch) == 1:
-            evaluated_batch.append(_eval_one(round_batch[0]))
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(round_batch)) as eval_pool:
-                eval_futs = [eval_pool.submit(_eval_one, item) for item in round_batch]
-                for fut in eval_futs:
-                    evaluated_batch.append(fut.result())
-
-        best_before_round = running_best
-        for exp, trec, eval_res, elapsed_wall_s, repaired in evaluated_batch:
-            tid = trec["trial_id"]
-            completed_trials += 1
-            eval_res["elapsed_wall_s"] = round(elapsed_wall_s, 3)
-            if repaired:
-                compile_repairs_used += 1
-                if eval_res.get("correct"):
-                    compile_repairs_succeeded += 1
-                archive.record_trace(
-                    "child",
-                    "compile_self_repair",
-                    f"{tid} repaired -> correct={eval_res.get('correct')}",
-                    {"trial_id": tid, "succeeded": bool(eval_res.get("correct")), "failure_category": eval_res.get("failure_category")},
-                    trial_id=tid,
-                )
-
-            p_row = parent_rows.get(exp["parent_id"])
-            p_spd = float(p_row["geomean_speedup_vs_baseline"]) if (p_row and p_row.get("geomean_speedup_vs_baseline")) else 1.0
-            c_spd = eval_res.get("geomean_speedup_vs_baseline")
-            if c_spd is not None and p_spd > 0:
-                eval_res["geomean_speedup_vs_source_parent"] = float(c_spd) / p_spd
-
-            stage = "qualification" if (eval_res.get("correct") and eval_res.get("robust_verdict") == "ROBUST") else "screen"
-            ev = archive.record_execution(tid, eval_res, stage=stage)
-
-            if ev["correct"] and ev["anti_cheat_pass"] and ev["robust_verdict"] != "NOT_ROBUST" and c_spd is not None:
-                running_best = max(running_best, float(c_spd))
-            pt = {
-                "trial_index": completed_trials,
-                "trial_id": tid,
-                "elapsed_wall_s": round(elapsed_wall_s, 3),
-                "trial_speedup": round(float(c_spd), 4) if c_spd is not None else None,
-                "best_speedup": round(running_best, 4),
-                "correct": bool(ev["correct"]),
-                "robust_verdict": ev["robust_verdict"],
-            }
-            best_curve_by_trial.append(pt)
-            best_curve_by_wall_s.append({"elapsed_wall_s": pt["elapsed_wall_s"], "best_speedup": pt["best_speedup"], "trial_id": tid})
-            archive.record_trace("trial", "wall_checkpoint", f"{tid} best={running_best:.3f}x @ {elapsed_wall_s:.1f}s", pt, trial_id=tid)
-
-            if verbose:
-                spd_s = f"{c_spd:.3f}x" if c_spd is not None else "FAIL"
-                print(
-                    f"[cklab:{run_id}] {tid} -> {ev['status']} correct={ev['correct']} "
-                    f"robust={ev['robust_verdict']} speedup={spd_s} "
-                    f"(prelock={eval_res.get('prelock_cpu_time_s', 0):.2f}s, "
-                    f"compile={eval_res.get('compile_time_s', 0):.1f}s, "
-                    f"gpu_lock={eval_res.get('gpu_lock_time_s', 0):.1f}s, wall={elapsed_wall_s:.1f}s)"
-                    + (f" err={ev['failure_summary']}" if not ev["correct"] else ""),
-                    flush=True,
-                )
-
-            if playbook is not None and (not playbook_readonly) and exp.get("cited_card_ids"):
-                valid_card_ids = {c["card_id"] for grp in retrieved_cards.values() for c in grp}
-                for cid in exp["cited_card_ids"]:
-                    if cid not in valid_card_ids:
+                        if verbose:
+                            print(
+                                f"[cklab:{run_id}] Dedup hit ({dup['trial_id']}), skipping GPU re-eval "
+                                f"(dedup_hits={dedup_hits}; budget untouched).",
+                                flush=True,
+                            )
                         continue
-                    spd_vs_p = eval_res.get("geomean_speedup_vs_source_parent")
-                    if ev["correct"] and ev["anti_cheat_pass"] and ev["robust_verdict"] != "NOT_ROBUST" and spd_vs_p and spd_vs_p >= 1.03:
-                        outcome = "helped"
-                    elif (not ev["correct"]) or (not ev["anti_cheat_pass"]) or ev["robust_verdict"] == "NOT_ROBUST" or (spd_vs_p is not None and spd_vs_p < 0.97):
-                        outcome = "hurt"
-                    else:
-                        outcome = "neutral"
-                    playbook.record_usage(
-                        card_id=cid,
-                        target_run_id=run_id,
-                        target_task_id=contract.task_id,
-                        target_trial_id=tid,
-                        outcome=outcome,
-                        measured_speedup_vs_parent=spd_vs_p,
-                        measured_speedup_vs_baseline=c_spd,
-                        notes=exp["direction"][:140],
-                    )
 
-            if effective_auto_promote and ev["correct"] and ev["anti_cheat_pass"] and ev["robust_verdict"] == "ROBUST":
-                promo = promote_trial_to_release(
-                    archive=archive,
-                    trial_id=tid,
-                    mechanism_summary=f"{exp['direction']} | {exp['hypothesis']}",
-                    exec_id=ev["exec_id"],
-                    entry_probe=effective_entry_probe,
+                mtags = infer_mechanism_tags(code, exp.get("mechanism_tags"))
+                if donor_ctxs:
+                    graft_trials += 1
+                    if "cross_branch_graft" not in mtags:
+                        mtags.append("cross_branch_graft")
+                trec = archive.register_trial(
+                    code=code,
+                    source_parent_id=exp["parent_id"],
+                    direction=exp["direction"],
+                    hypothesis=exp["hypothesis"],
+                    mechanism_tags=mtags,
+                    donor_ids=exp.get("donor_ids") or [],
+                    cited_card_ids=exp.get("cited_card_ids") or [],
                 )
-                if promo.get("promoted") and verbose:
-                    print(
-                        f"[cklab:{run_id}] PROMOTED {tid} -> {promo['version_id']} "
-                        f"(speedup={promo['speedup_vs_baseline']:.3f}x vs baseline, "
-                        f"{promo['speedup_vs_release_parent']:.3f}x vs release parent)",
-                        flush=True,
+                rel_src = _resolve_rel_src(trec["release_comparison_parent_id"])
+                round_batch.append((exp, trec, rel_src, donor_ctxs))
+
+            if not round_batch:
+                consecutive_no_progress_rounds += 1
+                if consecutive_no_progress_rounds >= 4:
+                    archive.record_trace(
+                        "campaign",
+                        "stalled_no_new_trials",
+                        f"Stopping after {consecutive_no_progress_rounds} consecutive rounds produced 0 new trials.",
+                        {"dedup_hits": dedup_hits, "completed_trials": completed_trials},
                     )
+                    break
+                continue
+            consecutive_no_progress_rounds = 0
 
-        if running_best >= best_before_round * 1.01:
-            plateau_rounds = 0
-        else:
-            plateau_rounds += 1
-
-        if on_round_complete is not None:
-            try:
-                on_round_complete(
-                    round_idx,
-                    {
-                        "round": round_idx,
-                        "completed_trials": completed_trials,
-                        "max_trials": max_trials,
-                        "running_best": round(running_best, 4),
-                        "plateau_rounds": plateau_rounds,
-                    },
+            evaluated_batch: list[dict[str, Any]] = []
+            if len(round_batch) == 1:
+                exp_0, trec_0, rel_0, dctx_0 = round_batch[0]
+                evaluated_batch.append(
+                    _eval_trial_with_inner_loop(exp_0, trec_0, rel_0, parent_rows, dctx_0, round_playbook_prompt, running_best)
                 )
-            except Exception as exc:
-                archive.record_trace("campaign", "round_hook_error", str(exc)[:200], {"round": round_idx, "error": str(exc)})
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(round_batch)) as eval_pool:
+                    eval_futs = [
+                        eval_pool.submit(
+                            _eval_trial_with_inner_loop,
+                            exp_i,
+                            trec_i,
+                            rel_i,
+                            parent_rows,
+                            dctx_i,
+                            round_playbook_prompt,
+                            running_best,
+                        )
+                        for exp_i, trec_i, rel_i, dctx_i in round_batch
+                    ]
+                    for fut in eval_futs:
+                        evaluated_batch.append(fut.result())
+
+            best_before_round = running_best
+            for res_bundle in evaluated_batch:
+                _commit_evaluated_trial(res_bundle, parent_rows)
+
+            if running_best >= best_before_round * 1.01:
+                plateau_rounds = 0
+            else:
+                plateau_rounds += 1
+
+            if on_round_complete is not None:
+                try:
+                    on_round_complete(
+                        round_idx,
+                        {
+                            "round": round_idx,
+                            "completed_trials": completed_trials,
+                            "max_trials": max_trials,
+                            "running_best": round(running_best, 4),
+                            "plateau_rounds": plateau_rounds,
+                            "streaming": False,
+                        },
+                    )
+                except Exception as exc:
+                    archive.record_trace("campaign", "round_hook_error", str(exc)[:200], {"round": round_idx, "error": str(exc)})
 
     best_rows = archive.query_readonly("SELECT * FROM v_best_correct LIMIT 1")
     releases = archive.query_readonly("SELECT * FROM releases WHERE state='released' AND invalidated=0 ORDER BY version_id ASC")
@@ -1138,12 +1783,20 @@ def run_search_campaign(
         "gate_profile": gate_profile,
         "hardware_telemetry": hardware_telemetry,
         "parallel_children": effective_parallel,
+        "streaming_slots": effective_streaming,
+        "child_max_inner_turns": effective_inner_turns,
+        "fast_screen_enabled": effective_fast_screen,
+        "robustness_on_best_only": bool(robustness_on_best_only),
         "llm_seed": getattr(llm, "seed", None),
         "wall_time_s": round(time.perf_counter() - t_campaign_start, 2),
         "trials_executed": len(all_nonbase),
         "dedup_hits": dedup_hits,
         "compile_repairs_used": compile_repairs_used,
         "compile_repairs_succeeded": compile_repairs_succeeded,
+        "fast_screens_run": fast_screens_run,
+        "inner_repairs_used": inner_repairs_used,
+        "inner_repairs_succeeded": inner_repairs_succeeded,
+        "graft_trials": graft_trials,
         "correct_trials": correct_cnt,
         "robust_trials": robust_cnt,
         "releases_count": len(releases),

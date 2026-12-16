@@ -334,6 +334,7 @@ class FSxQueueEvaluator:
         gate_profile: str = "strict",
         lock_during_compile: bool | None = None,
         timing_mode: str = "event",
+        screen_only: bool = False,
     ) -> dict[str, Any]:
         req_id = f"req_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
         payload = {
@@ -350,6 +351,7 @@ class FSxQueueEvaluator:
             "release_parent_source_path": str(Path(release_parent_source_path).resolve()) if release_parent_source_path else None,
             "gate_profile": gate_profile,
             "timing_mode": timing_mode,
+            "screen_only": bool(screen_only),
             "submitted_at": utc_now(),
         }
         if lock_during_compile is not None:

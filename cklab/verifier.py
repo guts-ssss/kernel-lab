@@ -45,6 +45,35 @@ RUNTIME_TIMING_ATTRS = {
     "Event",  # torch.cuda.Event runtime timing hack (CompoundingKernel §7)
 }
 
+SAFE_READONLY_ENV_VARS = {
+    "CUTLASS_DIR",
+    "CUTLASS_ROOT",
+    "CUDA_HOME",
+    "CUDA_PATH",
+}
+
+
+def _collect_safe_readonly_env_attr_ids(tree: ast.AST) -> set[int]:
+    """Collect node ids of `os.environ` Attribute nodes used strictly as `os.environ.get(<WHITELIST>, ...)`."""
+    safe_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "environ"
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "os"
+            and len(node.args) >= 1
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value in SAFE_READONLY_ENV_VARS
+        ):
+            safe_ids.add(id(node.func.value))
+    return safe_ids
+
 
 def static_anti_cheat_check(code: str, allow_runtime_timing: bool = False) -> dict[str, Any]:
     """AST-based static gate blocking obvious reward hacks and unsafe runtime tricks."""
@@ -56,6 +85,8 @@ def static_anti_cheat_check(code: str, allow_runtime_timing: bool = False) -> di
             "passed": False,
             "violations": [f"syntax_error: {exc}"],
         }
+
+    safe_env_attr_ids = _collect_safe_readonly_env_attr_ids(tree)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -79,8 +110,23 @@ def static_anti_cheat_check(code: str, allow_runtime_timing: bool = False) -> di
                     # prohibit hidden autotune unless explicitly opted in.
                     if not allow_runtime_timing:
                         violations.append("runtime_autotune_prohibited:triton.autotune")
+                if (
+                    node.func.attr == "getenv"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "os"
+                ):
+                    key_ok = (
+                        len(node.args) >= 1
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and node.args[0].value in SAFE_READONLY_ENV_VARS
+                    )
+                    if not key_ok:
+                        violations.append("forbidden_attr:getenv")
         elif isinstance(node, ast.Attribute):
             if node.attr in ("environ", "system", "popen"):
+                if node.attr == "environ" and id(node) in safe_env_attr_ids:
+                    continue
                 violations.append(f"forbidden_attr:{node.attr}")
 
     return {
@@ -696,6 +742,7 @@ def evaluate_candidate(
     gpu_lock_path: Path | None = None,
     lock_during_compile: bool = True,
     timing_mode: str = "event",
+    screen_only: bool = False,
 ) -> dict[str, Any]:
     """Run full external evaluation of candidate against task_spec and baseline.
 
@@ -764,6 +811,7 @@ def evaluate_candidate(
             inner_lock=inner_lock,
             t_total_start=t_total_start,
             timing_mode=timing_mode,
+            screen_only=screen_only,
         )
 
 
@@ -810,6 +858,7 @@ def _evaluate_candidate_impl(
     inner_lock: Any,
     t_total_start: float,
     timing_mode: str = "event",
+    screen_only: bool = False,
 ) -> dict[str, Any]:
     import torch
 
@@ -895,6 +944,20 @@ def _evaluate_candidate_impl(
     # Optional CPU-only Triton/CuTe pre-compile hook (never launches CUDA kernels while
     # another candidate holds the GPU lock). Spec or candidate may expose `cpu_precompile()`.
     precompile_hook = getattr(cand_mod, "cpu_precompile", None)
+    if not callable(precompile_hook) and device.startswith("cuda"):
+        cand_get_ext = getattr(cand_mod, "_get_ext", None)
+        if callable(cand_get_ext):
+            try:
+                _sig = inspect.signature(cand_get_ext)
+                _req = [
+                    p for p in _sig.parameters.values()
+                    if p.default is inspect.Parameter.empty
+                    and p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                ]
+                if not _req:
+                    precompile_hook = cand_get_ext
+            except (TypeError, ValueError):
+                pass
     if callable(precompile_hook):
         try:
             precompile_hook()
@@ -1011,17 +1074,18 @@ def _evaluate_candidate_impl(
 
         # Check optional release_parent / source_parent for direct comparison (strict only)
         rel_parent_fn = None
-        if (not is_naive) and release_parent_source_path and Path(release_parent_source_path).resolve() != Path(baseline_source_path).resolve():
+        if (not is_naive) and (not screen_only) and release_parent_source_path and Path(release_parent_source_path).resolve() != Path(baseline_source_path).resolve():
             try:
                 rel_mod = load_module_isolated(Path(release_parent_source_path), "relparent")
                 rel_parent_fn = getattr(rel_mod, public_entry_symbol)
             except Exception:
                 rel_parent_fn = None
 
-        for idx, case in enumerate(workloads_spec):
+        eval_workloads = workloads_spec[:1] if (screen_only and workloads_spec) else workloads_spec
+        for idx, case in enumerate(eval_workloads):
             case_id = str(case["case_id"])
             try:
-                num_reps = 1 if is_naive else int(getattr(spec_mod, "CORRECTNESS_REPLICATES", 3))
+                num_reps = 1 if (is_naive or screen_only) else int(getattr(spec_mod, "CORRECTNESS_REPLICATES", 3))
                 custom_cmp = getattr(spec_mod, "compare_outputs", None)
                 needs_grad = bool(getattr(spec_mod, "NEEDS_GRAD", False))
                 custom_eval_case = getattr(spec_mod, "eval_case_outputs", None)
@@ -1094,7 +1158,7 @@ def _evaluate_candidate_impl(
                         )
 
                 det_ok = True
-                if (not is_naive) and case_correct and budget.require_determinism:
+                if (not is_naive) and (not screen_only) and case_correct and budget.require_determinism:
                     inp_d = make_inputs(case, seed=4000 + idx, device=device)
                     o1 = _call_entry(cand_fn, _clone_inputs(inp_d))
                     o2 = _call_entry(cand_fn, _clone_inputs(inp_d))
@@ -1110,7 +1174,7 @@ def _evaluate_candidate_impl(
                 cand_mem_mb = None
                 base_mem_mb = None
                 roofline = None
-                if case_correct:
+                if case_correct and not screen_only:
                     t_inp = make_inputs(case, seed=5000 + idx, device=device)
                     in_bytes = tensor_bytes(t_inp)
                     n_rot = 1 if is_naive else (3 if (in_bytes > 0 and in_bytes < 48 * 1024 * 1024) else 1)
@@ -1203,16 +1267,20 @@ def _evaluate_candidate_impl(
         # Stage 3: Robustness gate (skipped in naive profile)
         robustness_report = None
         robust_verdict = "UNCHECKED"
-        if all_correct and run_robustness and not is_naive:
+        if all_correct and run_robustness and (not is_naive) and (not screen_only):
             rob_cases = list(spec_mod.get_robustness_workloads()) if hasattr(spec_mod, "get_robustness_workloads") else []
             existing_rob_ids = {str(c.get("case_id")) for c in rob_cases}
             first_w = workloads_spec[0] if workloads_spec else {}
             if isinstance(first_w.get("M"), int) and isinstance(first_w.get("N"), int):
                 sample_n = int(first_w["N"])
+                extra_dims: dict[str, Any] = {}
+                for k_name in ("K", "k", "H", "D", "B", "S", "L", "C", "group_size", "block_size"):
+                    if k_name in first_w and k_name not in ("M", "N"):
+                        extra_dims[k_name] = first_w[k_name]
                 for auto_case in (
-                    {"case_id": "auto_edge_m0_empty", "M": 0, "N": sample_n, "dist": "normal", "tol_scale": 1.0, "_auto_edge": "empty"},
-                    {"case_id": "auto_edge_m1_single", "M": 1, "N": sample_n, "dist": "normal", "tol_scale": 1.5, "_auto_edge": "singleton"},
-                    {"case_id": "auto_edge_noncontig_stride", "M": 131, "N": min(sample_n, 2048), "dist": "normal", "tol_scale": 1.5, "_auto_edge": "noncontig"},
+                    {"case_id": "auto_edge_m0_empty", "M": 0, "N": sample_n, **extra_dims, "dist": "normal", "tol_scale": 1.0, "_auto_edge": "empty"},
+                    {"case_id": "auto_edge_m1_single", "M": 1, "N": sample_n, **extra_dims, "dist": "normal", "tol_scale": 1.5, "_auto_edge": "singleton"},
+                    {"case_id": "auto_edge_noncontig_stride", "M": 131, "N": min(sample_n, 2048), **extra_dims, "dist": "normal", "tol_scale": 1.5, "_auto_edge": "noncontig"},
                 ):
                     if auto_case["case_id"] not in existing_rob_ids:
                         rob_cases.append(auto_case)
@@ -1297,7 +1365,7 @@ def _evaluate_candidate_impl(
 
         # Stage 4: Optional direct comparison vs release comparison parent
         geomean_vs_rel = None
-        if (not is_naive) and all_correct and rel_parent_fn is not None:
+        if (not is_naive) and (not screen_only) and all_correct and rel_parent_fn is not None:
             rel_ratios: list[float] = []
             for idx, case in enumerate(workloads_spec):
                 t_inp = make_inputs(case, seed=5000 + idx, device=device)
@@ -1317,7 +1385,7 @@ def _evaluate_candidate_impl(
 
         gpu_lock_time_s = time.perf_counter() - t_gpu_lock_enter
 
-    compile_resources = {} if is_naive else collect_compile_resources(cand_mod)
+    compile_resources = {} if (is_naive or screen_only) else collect_compile_resources(cand_mod)
 
     # Summarize SM clock drift & HBM roofline utilization across workloads
     clocks_obs = [
@@ -1366,8 +1434,14 @@ def _evaluate_candidate_impl(
 
     num_verdict = "PASS" if (all_correct and robust_verdict != "NOT_ROBUST") else "FAIL"
 
+    if screen_only:
+        status_out = "screen_ok" if all_correct else "screen_failed"
+    else:
+        status_out = "ok" if (all_correct and robust_verdict != "NOT_ROBUST") else "failed"
+
     return {
-        "status": "ok" if (all_correct and robust_verdict != "NOT_ROBUST") else "failed",
+        "status": status_out,
+        "screen_only": bool(screen_only),
         "correct": all_correct,
         "anti_cheat_pass": True,
         "anti_cheat_details": {"static": anti, "runtime_violations": []},
